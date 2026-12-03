@@ -223,6 +223,11 @@ export function isInternalFilePath(path: string): boolean {
   return path.startsWith(INTERNAL_FILE_PREFIX);
 }
 
+/** External files recorded by affected clients do not belong to the vault. */
+export function isExternalFilePath(path: string): boolean {
+  return /^(?:i:)?file:/i.test(path);
+}
+
 /** Most paths one `readNotes` round trip to the vault object serves. */
 export const READ_NOTES_BATCH_SIZE = 50;
 

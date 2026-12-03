@@ -45,6 +45,7 @@ import {
 import {
   isHiddenPath,
   isReservedPath,
+  isExternalFilePath,
   parseVaultObjectName,
   READ_NOTES_BATCH_SIZE,
   vaultObjectName,
@@ -244,6 +245,7 @@ function isExcludedByFolders(path: string, excludedFolders: string[]): boolean {
 function isIndexableMarkdownPath(path: string, policy: VaultPolicy): boolean {
   return (
     path.endsWith(".md") &&
+    !isExternalFilePath(path) &&
     !isReservedPath(path, policy.reservedPaths) &&
     !isExcludedByFolders(path, policy.excludedFolders) &&
     // "i:" marks files LiveSync's hidden file sync carries (".obsidian/…").
@@ -967,7 +969,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
       }
       case "readNote": {
         const path = typeof body.path === "string" ? body.path : "";
-        if (!path || !this.dbExists()) return json({ content: null });
+        if (!path || isExternalFilePath(path) || !this.dbExists()) return json({ content: null });
         // Hidden files synced by LiveSync ("internal files") carry an "i:" prefix.
         const content = await this.fileContent(path) ?? await this.fileContent(`i:${path}`);
         return json({ content });
@@ -985,10 +987,17 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
         if (this.dbExists() && paths.length > 0) {
           // Single pass over winning revisions; per-path lookups would repeat
           // the JSON-scan fallback that once blew the DO CPU limit.
-          const wanted = new Set(paths);
-          for (const row of this.listNoteRevisionsForFts(paths)) {
+          const wanted = new Set(paths.filter(path => !isExternalFilePath(path)));
+          for (const row of this.listNoteRevisionsForFts([...wanted])) {
             if (wanted.has(row.fts_path) && contents[row.fts_path] == null) {
               contents[row.fts_path] = await this.fileContentForRow(row);
+            }
+          }
+          const missing = [...wanted].filter(path => contents[path] == null);
+          if (missing.length && this.usesNfcIds()) {
+            for (const path of missing) {
+              const row = this.findNfcNoteRow(path);
+              if (row) contents[path] = await this.fileContentForRow(row);
             }
           }
         }
@@ -1047,7 +1056,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     const content = typeof body.content === "string" ? body.content : null;
     const expectedBaseHash =
       typeof body.expectedBaseHash === "string" ? body.expectedBaseHash : "";
-    if (!path.endsWith(".md") || !isSafeVaultPath(path) || content == null) {
+    if (!path.endsWith(".md") || isExternalFilePath(path) || !isSafeVaultPath(path) || content == null) {
       return json({ error: "Invalid Markdown note path" }, { status: 400 });
     }
     if (!this.dbExists()) {
@@ -1086,8 +1095,8 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
 
     const now = Date.now();
     const noteDoc: DocBody = {
-      _id: existing?.id ?? noteDocIdForPath(path, this.usesCaseInsensitiveIds()),
-      path,
+      _id: existing?.id ?? noteDocIdForPath(this.usesNfcIds() ? path.normalize("NFC") : path, this.usesCaseInsensitiveIds()),
+      path: existingDoc?.path ?? path,
       children,
       ctime:
         typeof existingDoc?.ctime === "number" && !docIsDeleted(existingDoc)
@@ -1110,6 +1119,12 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     return json({ ok: true, path, rev: result.rev });
   }
 
+  private usesNfcIds(): boolean {
+    const version = this.winningRow("obsydian_livesync_version");
+    const features = version && !version.deleted && cloneBody(version).used_features;
+    return Array.isArray(features) && features.includes("nfc-path-identity-v1");
+  }
+
   /** True when existing note ids look lower-cased relative to their paths. */
   private usesCaseInsensitiveIds(): boolean {
     const row = this.first<{ id: string; path: string }>(
@@ -1120,7 +1135,8 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
        LIMIT 1`,
     );
     if (!row) return false;
-    return row.id !== row.path && row.id.replace(/^\//, "") === row.path.toLowerCase();
+    const path = this.usesNfcIds() ? row.path.normalize("NFC") : row.path;
+    return row.id === noteDocIdForPath(path, true);
   }
 
   private listNoteFiles(): LiveSyncFileRow[] {
@@ -1150,10 +1166,11 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
          )`,
     ));
     files.sort((a, b) => a.path.localeCompare(b.path));
-    return files;
+    return files.filter(file => !isExternalFilePath(file.path));
   }
 
   private findNoteRow(path: string, includeDeleted = false): RevRow | null {
+    if (isExternalFilePath(path)) return null;
     let row = this.first<RevRow>(
       `SELECT r.*
        FROM docs d
@@ -1173,9 +1190,23 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
        LIMIT 1`,
       path,
     );
-    if (!row) return null;
+    if (!row) return this.usesNfcIds() ? this.findNfcNoteRow(path, includeDeleted) : null;
     const hydrated = this.hydrateRevision(row);
     return !includeDeleted && docIsDeleted(cloneBody(hydrated)) ? null : hydrated;
+  }
+
+  private findNfcNoteRow(path: string, includeDeleted = false): RevRow | null {
+    const nfc = path.normalize("NFC");
+    const ids = new Set([noteDocIdForPath(nfc, false), noteDocIdForPath(nfc, true)]);
+    for (const id of ids) {
+      const row = this.winningRow(id);
+      if (!row) continue;
+      const doc = cloneBody(row);
+      if (typeof doc.path === "string" && doc.path.normalize("NFC") === nfc) {
+        return !includeDeleted && docIsDeleted(doc) ? null : row;
+      }
+    }
+    return null;
   }
 
   private async fileContent(path: string): Promise<string | null> {
@@ -2002,6 +2033,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
    * to a hashed segment.
    */
   private ftsDocIsLive(path: string, hash: string | null): boolean {
+    if (isExternalFilePath(path)) return false;
     const row = this.first<{ hash: string | null; fts_hash: string | null }>(
       `SELECT hash, fts_hash FROM index_state WHERE path = ?`,
       path,

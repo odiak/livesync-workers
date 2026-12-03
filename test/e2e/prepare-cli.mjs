@@ -3,9 +3,9 @@ import { resolve, join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 const exec = promisify(execFile);
-export const CLI_COMMIT = '27a2d9e8c9672fb8df522470712da3cc6e35af11';
+export const CLI_COMMIT = '43cc575f90106cc301e2a3264356bef7b531311c';
 export async function prepareCli() {
-  const source = resolve(process.env.LIVESYNC_CLI_SOURCE ?? '.local/e2e/livesync-cli');
+  const source = resolve(process.env.LIVESYNC_CLI_SOURCE ?? '.local/e2e/livesync-cli-1.0.53');
   const evidence = resolve('.local/e2e/cli-evidence');
   await mkdir(evidence, { recursive: true });
   const environment = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
@@ -16,13 +16,13 @@ export async function prepareCli() {
     await mkdir(resolve('.local/e2e'), { recursive: true });
     await exec(
       'git',
-      ['clone', '--depth', '1', '--branch', '1.0.34', 'https://github.com/vrtmrz/obsidian-livesync.git', source],
+      ['clone', '--depth', '1', '--branch', '1.0.53', 'https://github.com/vrtmrz/obsidian-livesync.git', source],
       { env: environment, timeout: 60_000 },
     );
   }
   const commit = (await run('git', ['rev-parse', 'HEAD'])).trim();
   if (commit !== CLI_COMMIT || (await run('git', ['status', '--porcelain'])).trim())
-    throw new Error('Official CLI checkout must match the pinned clean 1.0.34 source');
+    throw new Error('Official CLI checkout must match the pinned clean 1.0.53 source');
   const receiptPath = join(evidence, 'official-cli-build.json');
   const receipt = JSON.parse(await readFile(receiptPath, 'utf8').catch(() => '{}'));
   if (
@@ -39,7 +39,7 @@ export async function prepareCli() {
     );
     await writeFile(
       receiptPath,
-      JSON.stringify({ source, commit, tag: '1.0.34', sharedCore: core.version, node: process.version }),
+      JSON.stringify({ source, commit, tag: '1.0.53', sharedCore: core.version, node: process.version }),
     );
   }
   return {

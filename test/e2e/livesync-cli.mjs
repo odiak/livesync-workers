@@ -7,6 +7,7 @@ import { resolve, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { checkFastFetch } from './fast-fetch.mjs';
 import { prepareCli } from './prepare-cli.mjs';
 import { startBackend } from './backend.mjs';
 const exec = promisify(execFile);
@@ -116,9 +117,11 @@ async function step(name, operation) {
 try {
   cli = await prepareCli();
   result.officialCli = cli.receipt;
-  assert.equal(cli.receipt.sharedCore, '0.1.35');
+  assert.equal(cli.receipt.sharedCore, '0.8.1');
   directory = await mkdtemp(join(tmpdir(), 'livesync-cli-workers-e2e-'));
   backend = await startBackend();
+  await step('Fast Fetch receives concurrent writes and resumes from its durable checkpoint',
+    () => checkFastFetch(backend, cli, directory));
   for (const id of ['a', 'b']) assert.equal((await backend.request(id, '', { method: 'PUT' })).status, 200);
   const a = await client('writer', 'a'),
     reader = await client('reader', 'a'),

@@ -1,10 +1,10 @@
 {
   "repository": "vrtmrz/obsidian-livesync",
-  "version": "1.0.34",
+  "version": "1.0.53",
   "sha256": {
-    "main.js": "45d6567f7ac4e3836e92519db454f415beb5f1c2aa18c4c46951be7113d77f5f",
-    "manifest.json": "7c02b256d9581da2f0edac64bba8104652814b4fcde816a9c91a5f4e2816827b",
-    "styles.css": "4ba00bef417ee98d9a62dd9febb792dc6555949cfc9e8e069450ad699ab2b9f0"
+    "main.js": "57f51eb2c197fbef6b5dced3572e8da523c66b8623e61427b069bc69a6e75cdb",
+    "manifest.json": "bd2a4c79b2e8d793186c1804bfe6f807ece20429315033194c377d4fb877ffb5",
+    "styles.css": "e8f9b5881c4f0048a73245ba8679d5c4fd97ebb182cabe345d75b06e33f68ed4"
   },
   "obsidian": {
     "version": "1.13.7",
