@@ -110,6 +110,12 @@ describe("chunk garbage collection", () => {
     expect((await t.request("/h:e")).status).toBe(200);
     const changes = await (await t.request("/_changes")).json() as { results: Array<{ id: string; deleted?: boolean }> };
     expect(changes.results.filter(c => c.deleted).map(c => c.id)).toEqual(["h:d"]);
+    // On-demand chunk clients pull with `{ type: { $ne: "leaf" } }` and must not receive chunk tombstones.
+    const filtered = await (await t.request("/_changes?style=all_docs", { selector: { type: { $ne: "leaf" } } })).json() as {
+      results: Array<{ id: string; deleted?: boolean }>;
+    };
+    expect(filtered.results.map(c => c.id)).not.toContain("h:d");
+    expect(filtered.results.map(c => c.id)).toEqual(["one.md", "held.md", "two.md"]);
     expect(await (await t.request("/internal/op", { op: "readNote", path: "one.md" })).json()).toEqual({ content: "aaa" + large });
 
     // Compaction unreferenced the object; maintenance deletes it.
@@ -253,5 +259,36 @@ describe("chunk garbage collection", () => {
     expect(second.status.orphans.count).toBe(0);
     expect((await t.request("/internal/chunk-gc", { action: "purge" })).status).toBe(400);
     expect((await t.gc({ action: "collect", graceMs: 0 })).collected?.count).toBe(0);
+  });
+
+  it("migrates legacy untyped chunk tombstones so filtered _changes skips them", async () => {
+    const t = setup();
+    await t.create();
+    // Simulate a pre-v5 vault that already has a bare chunk tombstone and a deleted file tombstone.
+    await t.put([
+      note("keep.md", ["h:keep"]),
+      leaf("h:keep", "keep"),
+      { _id: "h:legacy-dead", _rev: "2-dead", _deleted: true },
+      { _id: "gone.md", _rev: "2-gone", _deleted: true },
+    ]);
+    t.database.prepare("DELETE FROM _sql_schema_migrations WHERE id >= 5").run();
+    // Re-open the DO against the same SQLite database to run migration v5.
+    const env = testEnv({ FTS_BUCKET: memoryBucket().bucket, semanticSearch: false });
+    class ReopenedVault extends LiveSyncVaultDO<typeof env> {
+      protected host() { return testHost(env); }
+      protected bindings() { return t.bindings; }
+    }
+    const reopened = new ReopenedVault({ storage: t.storage, id: { name: "tenant:vault" } } as unknown as DurableObjectState, env);
+    const req = (path: string, body?: unknown) => reopened.fetch(new Request(`https://db${path}`, {
+      method: body === undefined ? "GET" : "POST",
+      headers: { "Content-Type": "application/json", [INTERNAL_SECRET_HEADER]: TEST_SECRET },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    }));
+    const filtered = await (await req("/_changes?style=all_docs", { selector: { type: { $ne: "leaf" } } })).json() as {
+      results: Array<{ id: string; deleted?: boolean }>;
+    };
+    expect(filtered.results.map(r => r.id)).toEqual(["keep.md", "gone.md"]);
+    const unfiltered = await (await req("/_changes")).json() as { results: Array<{ id: string; deleted?: boolean }> };
+    expect(unfiltered.results.filter(r => r.deleted).map(r => r.id)).toEqual(["h:legacy-dead", "gone.md"]);
   });
 });

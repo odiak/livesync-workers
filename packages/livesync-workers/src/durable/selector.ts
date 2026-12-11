@@ -159,6 +159,36 @@ export function matchesSelector(doc: DocBody, selector: Selector | null): boolea
   return true;
 }
 
+function matchesMissingTypedField(
+  field: "type" | "path" | "size" | "mtime",
+  condition: unknown,
+): boolean | undefined {
+  const expectedType = field === "type" || field === "path" ? "string" : "number";
+  if (condition == null || typeof condition !== "object" || Array.isArray(condition)) {
+    return typeof condition === expectedType ? false : undefined;
+  }
+  const entries = Object.entries(condition as Record<string, unknown>);
+  if (entries.length === 0) return true;
+  let unknown = false;
+  for (const [op, expected] of entries) {
+    let matched: boolean | undefined;
+    if (op === "$eq") {
+      matched = typeof expected === expectedType ? false : undefined;
+    } else if (op === "$ne") {
+      matched = typeof expected === expectedType ? true : undefined;
+    } else if (op === "$in" && Array.isArray(expected)) {
+      matched = expected.every((item) => typeof item === expectedType) ? false : undefined;
+    } else if (op === "$nin" && Array.isArray(expected)) {
+      matched = expected.every((item) => typeof item === expectedType) ? true : undefined;
+    } else {
+      matched = undefined;
+    }
+    if (matched === false) return false;
+    if (matched === undefined) unknown = true;
+  }
+  return unknown ? undefined : true;
+}
+
 /** Unknown fields need the body; SQL NULL does not distinguish missing, null or a non-scalar value. */
 export function matchesMetadata(
   row: RevRow,
@@ -184,6 +214,13 @@ export function matchesMetadata(
             : parts.includes(undefined)
               ? undefined
               : false;
+    } else if (field === "type" || field === "path" || field === "size" || field === "mtime") {
+      if (!metadata) {
+        matched = undefined;
+      } else {
+        const value = metadata[field];
+        matched = value == null ? matchesMissingTypedField(field, condition) : matchesCondition(value, condition);
+      }
     } else {
       const value =
         field === "_id"
@@ -194,9 +231,7 @@ export function matchesMetadata(
               ? true
               : field === "deleted" && metadata?.soft_deleted
                 ? true
-                : field === "type" || field === "path" || field === "size" || field === "mtime"
-                  ? metadata?.[field]
-                  : undefined;
+                : undefined;
       matched = value == null ? undefined : matchesCondition(value, condition);
     }
     if (matched === false) return false;
