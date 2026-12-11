@@ -1,7 +1,8 @@
 // Real official LiveSync CLI/shared core ↔ real local Workers/R2/DO.
 // This suite does not start Obsidian or claim renderer/plugin integration.
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, writeFile, rm, open, unlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, rm, open, unlink, readdir, access } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -108,6 +109,37 @@ async function expectMissing(client, path) {
 }
 async function sync(...clients) {
   for (const client of clients) await client.run('sync');
+}
+function mulberry32(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+async function inspectLocalPouch(cliInfo, dbRoot) {
+  const entries = await readdir(dbRoot, { withFileTypes: true });
+  let levelDbPath = null;
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+    const candidate = join(dbRoot, entry.name);
+    const hasCurrent = await access(join(candidate, 'CURRENT')).then(() => true, () => false);
+    if (hasCurrent) {
+      levelDbPath = candidate;
+      break;
+    }
+  }
+  assert.ok(levelDbPath, `Expected LevelDB directory under ${dbRoot}`);
+  const req = createRequire(join(cliInfo.source, 'src/apps/cli/package.json'));
+  const PouchDB = req('pouchdb-core').plugin(req('pouchdb-adapter-leveldb'));
+  const db = new PouchDB(levelDbPath);
+  try {
+    return await db.allDocs({ include_docs: true, conflicts: true });
+  } finally {
+    await db.close();
+  }
 }
 async function step(name, operation) {
   await operation();
@@ -229,6 +261,131 @@ try {
     await expectMissing(fresh, '日本語.md');
     await sync(foreign);
     await expectFile(foreign, '日本語.md', Buffer.from('foreign'));
+  });
+  await step('long-idle readChunksOnline client catches up without conflicts after randomized edits, chunk GC, and compaction', async () => {
+    assert.equal((await backend.request('catchup', '', { method: 'PUT' })).status, 200);
+    const catchupWriter = await client('catchup-writer', 'catchup');
+    const catchupReader = await client('catchup-reader', 'catchup');
+    const rand = mulberry32(20261212);
+    const paths = [
+      'notes/daily-0.md',
+      'notes/daily-1.md',
+      'journal/日記-2.md',
+      'notes/draft-3.md',
+      'notes/ref-4.md',
+      'assets/blob-5.bin',
+      'notes/todo-6.md',
+      'journal/メモ-7.md',
+    ];
+    const sharedSection = '共通セクション\n' + 'あいうえお'.repeat(80) + '\n';
+    const makeContent = (path, tag) => {
+      if (path.endsWith('.bin')) {
+        const seed = Math.floor(rand() * 251) + 1;
+        return Buffer.from(Array.from({ length: 130_007 }, (_, i) => (i * seed + tag.length) % 256));
+      }
+      const blocks = [
+        `# ${path} (${tag})\n`,
+        rand() < 0.5 ? sharedSection : `unique-${tag}-${Math.floor(rand() * 1e6)}\n`,
+        '本文: ' + '日本語テキスト'.repeat(20 + Math.floor(rand() * 40)) + '\n',
+      ];
+      return Buffer.from(blocks.join(''));
+    };
+
+    const expected = new Map();
+    const everDeleted = new Set();
+    const stats = { writes: 0, updates: 0, deletes: 0, recreates: 0, collectedChunks: 0 };
+
+    // Phase 1: Initial baseline synced across both writer and reader.
+    for (const path of ['notes/daily-0.md', 'journal/日記-2.md', 'notes/draft-3.md', 'assets/blob-5.bin']) {
+      const bytes = makeContent(path, 'init');
+      await fixture(catchupWriter, path, bytes);
+      expected.set(path, bytes);
+      stats.writes += 1;
+    }
+    await sync(catchupWriter, catchupReader);
+    for (const [path, bytes] of expected) await expectFile(catchupReader, path, bytes);
+
+    // Phase 2: Leave catchupReader offline while catchupWriter accumulates randomized edits across 3 GC/compact rounds.
+    for (let round = 0; round < 3; round += 1) {
+      for (let op = 0; op < 8; op += 1) {
+        const path = paths[Math.floor(rand() * paths.length)];
+        const isLive = expected.has(path);
+        const roll = rand();
+        if (!isLive || roll < 0.65) {
+          const bytes = makeContent(path, `r${round}-op${op}`);
+          await fixture(catchupWriter, path, bytes);
+          expected.set(path, bytes);
+          stats.writes += 1;
+          if (isLive) stats.updates += 1;
+          else if (everDeleted.has(path)) stats.recreates += 1;
+        } else {
+          await catchupWriter.run('rm', path);
+          expected.delete(path);
+          everDeleted.add(path);
+          stats.deletes += 1;
+        }
+      }
+      await sync(catchupWriter);
+      await backend.chunkGc('catchup', { action: 'scan' });
+      const collected = await backend.chunkGc('catchup', {
+        action: 'collect',
+        graceMs: 0,
+        deletedFilesGraceMs: 0,
+      });
+      stats.collectedChunks += collected.collected.count;
+      await backend.compact('catchup');
+      // Pull GC tombstones back to the writer so recreating a previously collected chunk re-uploads it.
+      await sync(catchupWriter);
+    }
+
+    assert.ok(stats.updates > 0, 'Expected randomized updates');
+    assert.ok(stats.deletes > 0, 'Expected randomized deletes');
+    assert.ok(stats.recreates > 0, 'Expected randomized recreates');
+    assert.ok(stats.collectedChunks > 0, 'Expected GC to collect orphaned chunks');
+
+    // Phase 3: Long-idle readChunksOnline reader catches up in one sync.
+    await sync(catchupReader);
+
+    // Verify every live file reconstructs exact bytes and every deleted path is missing.
+    for (const path of paths) {
+      const bytes = expected.get(path);
+      if (bytes) await expectFile(catchupReader, path, bytes);
+      else await expectMissing(catchupReader, path);
+    }
+
+    // Bidirectional sync after catch-up introduces zero conflicts on user notes or chunks,
+    // and any chunk cached locally by readChunksOnline belongs only to currently live files.
+    // (Independent CLI clients each seed `obsydian_livesync_version` on first boot, so skip that internal doc.)
+    await sync(catchupReader, catchupWriter);
+    const remoteAll = await (await backend.request('catchup', '/_all_docs?include_docs=true&conflicts=true')).json();
+    const liveRemoteChunks = new Set();
+    for (const row of remoteAll.rows) {
+      if (row.id !== 'obsydian_livesync_version') {
+        assert.deepEqual(row.doc?._conflicts ?? [], [], `No remote conflict on ${row.id}`);
+      }
+      if (row.doc && row.doc.deleted !== true && Array.isArray(row.doc.children)) {
+        for (const chunkId of row.doc.children) liveRemoteChunks.add(chunkId);
+      }
+    }
+    const localFinal = await inspectLocalPouch(cli, catchupReader.db);
+    for (const row of localFinal.rows) {
+      if (row.id !== 'obsydian_livesync_version') {
+        assert.deepEqual(row.doc?._conflicts ?? [], [], `No final local conflict on ${row.id}`);
+      }
+      if (row.id.startsWith('h:')) {
+        assert.ok(liveRemoteChunks.has(row.id), `Locally cached chunk ${row.id} must belong to a live file`);
+      }
+    }
+
+    // A brand-new client with an empty local DB can also read every live file (proving recreated chunks exist on server).
+    const freshCatchup = await client('catchup-fresh', 'catchup');
+    await sync(freshCatchup);
+    for (const path of paths) {
+      const bytes = expected.get(path);
+      if (bytes) await expectFile(freshCatchup, path, bytes);
+      else await expectMissing(freshCatchup, path);
+    }
+    result.longIdleCatchup = { ...stats, liveFiles: expected.size };
   });
   result.status = 'passed';
 } catch (error) {

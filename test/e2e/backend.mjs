@@ -33,7 +33,7 @@ export async function startBackend() {
   const origin = `http://127.0.0.1:${port}`;
   const secret = randomBytes(24).toString('hex');
   const password = randomBytes(24).toString('hex');
-  const vaults = ['a', 'b', 'fast'].map((id) => ({
+  const vaults = ['a', 'b', 'fast', 'catchup'].map((id) => ({
     vaultId: id,
     tenantId: 'e2e',
     databaseName: `vault-${id}`,
