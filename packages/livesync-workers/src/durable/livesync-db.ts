@@ -467,10 +467,10 @@ function compareCodePoints(a: string, b: string): number {
 export abstract class LiveSyncVaultDO<TEnv = unknown> {
   /** Last successful setAlarm, as a cheap time-based throttle (never a hard gate). */
   private lastIndexScheduleAt = 0;
-  private selectorFallbacks = 0;
-  private selectorScanned = 0;
   private maintenance = Promise.resolve();
-  private exclusive = Promise.resolve();
+  private activeReaders = 0;
+  private writerActive = false;
+  private readonly lockWaiters: Array<{ mode: "shared" | "exclusive"; grant: () => void }> = [];
   private readonly chunkBodies: ChunkBodyStore;
   private readonly chunkGc: ChunkGarbageCollector;
 
@@ -487,17 +487,86 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     }
   }
 
-  /** Serialize vault operations across R2 awaits, including compaction and migration. */
-  private async withExclusive<T>(operation: () => Promise<T>): Promise<T> {
-    const previous = this.exclusive;
-    let release!: () => void;
-    this.exclusive = new Promise<void>((resolve) => { release = resolve; });
-    await previous;
+  private drainLockWaiters(): void {
+    while (!this.writerActive && this.lockWaiters.length > 0) {
+      const next = this.lockWaiters[0]!;
+      if (next.mode === "exclusive") {
+        if (this.activeReaders > 0) return;
+        this.lockWaiters.shift();
+        this.writerActive = true;
+        next.grant();
+        return;
+      }
+      this.lockWaiters.shift();
+      this.activeReaders += 1;
+      next.grant();
+    }
+  }
+
+  /** Allow concurrent read requests while staying serialized against writers and compaction/purge. */
+  private async withShared<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.writerActive || this.lockWaiters.length > 0) {
+      await new Promise<void>((resolve) => {
+        this.lockWaiters.push({ mode: "shared", grant: resolve });
+      });
+    } else {
+      this.activeReaders += 1;
+    }
     try {
       return await operation();
     } finally {
-      release();
+      this.activeReaders -= 1;
+      this.drainLockWaiters();
     }
+  }
+
+  /** Serialize vault mutations across R2 awaits, including compaction, GC and migration. */
+  private async withExclusive<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.writerActive || this.activeReaders > 0 || this.lockWaiters.length > 0) {
+      await new Promise<void>((resolve) => {
+        this.lockWaiters.push({ mode: "exclusive", grant: resolve });
+      });
+    } else {
+      this.writerActive = true;
+    }
+    try {
+      return await operation();
+    } finally {
+      this.writerActive = false;
+      this.drainLockWaiters();
+    }
+  }
+
+  private isExclusiveRequest(
+    method: string,
+    pathname: string,
+    body: Record<string, unknown> | null,
+  ): boolean {
+    if (method === "GET" || method === "HEAD" || method === "OPTIONS") return false;
+    if (pathname.startsWith("/internal/")) {
+      if (pathname === "/internal/op") {
+        const op = typeof body?.op === "string" ? body.op : "";
+        return op === "writeNote" || op === "reindex" || op === "ftsRebuild";
+      }
+      return true;
+    }
+    const first = pathname.split("/").filter(Boolean)[0] ?? "";
+    if (
+      method === "POST" &&
+      (first === "_changes" ||
+        first === "_revs_diff" ||
+        first === "_bulk_get" ||
+        first === "_all_docs" ||
+        first === "_find")
+    ) {
+      return false;
+    }
+    // `_local` replication checkpoints live in their own table with optimistic
+    // rev checks and never touch docs/revs/R2; keeping them on the shared lock
+    // avoids stalling checkpoints behind concurrent R2 chunk reads while still
+    // serializing against database deletion/purge.
+    if (first === "_local") return false;
+    return true;
   }
 
   constructor(
@@ -779,7 +848,8 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
       const pathname = new URL(request.url).pathname;
       const body = request.method === "POST" && pathname === "/internal/op" ? await readJsonBody(request) : null;
       const destructive = (request.method === "DELETE" && pathname === "/") || pathname === "/internal/purge" || body?.op === "reindex" || body?.op === "ftsRebuild";
-      const run = () => this.withExclusive(() => this.route(request));
+      const exclusive = this.isExclusiveRequest(request.method, pathname, body);
+      const run = () => (exclusive ? this.withExclusive(() => this.route(request)) : this.withShared(() => this.route(request)));
       return await (destructive ? this.withMaintenance(run) : run());
     } catch (error) {
       if (error instanceof BadRequestError) return couchError(400, "bad_request", error.message);
@@ -1398,7 +1468,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
       const ftsDue = Number(this.getMeta(FTS_REBUILD_AT_META_KEY));
       if (!this.externalFullText() && ftsDue && ftsDue <= Date.now() && this.getMeta("maintenance_phase") === "index") {
         this.setMeta("maintenance_phase", "fts");
-        await this.withExclusive(() => this.maybeRunFtsBuild());
+        await this.withShared(() => this.maybeRunFtsBuild());
         await this.scheduleIndexing(0);
         return;
       }
@@ -1410,7 +1480,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
       // must not roll back the vector-indexing progress made above (SQLite DO
       // events are transactional), so defer it whenever this event did work.
       if (more || (worked && !retry)) await this.scheduleIndexing(0);
-      else if (!retry) await this.withExclusive(() => this.maybeRunFtsBuild());
+      else if (!retry) await this.withShared(() => this.maybeRunFtsBuild());
     } catch (error) {
       console.warn("LiveSync indexing failed", error);
       this.setMeta("index_retry_at", String(Date.now() + INDEX_RETRY_DELAY_MS));
@@ -1441,7 +1511,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     const fullText = this.bindings().fullText;
     const policy = await this.loadPolicy(ref);
     if (fullText?.indexVersion && this.getMeta("external_fts_version") !== fullText.indexVersion) {
-      await this.withExclusive(async () => {
+      await this.withShared(async () => {
         await this.requestFullTextRebuild();
         this.setMeta("external_fts_version", fullText.indexVersion!);
         this.setMeta("external_fts_building", "1");
@@ -1460,7 +1530,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     let moreChanges = false;
     let cacheReads = 0;
     let preparationLimit = false;
-    const prepared = await this.withExclusive(async () => {
+    const prepared = await this.withShared(async () => {
       if (this.embeddingNeedsVersionUpgrade()) {
         this.ctx.storage.sql.exec(`UPDATE index_state SET hash = NULL, pending = 1, attempts = 0`);
         this.setMeta(INDEXED_SEQ_META_KEY, "0");
@@ -1587,7 +1657,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
       }
     }
     const publishedAt = Date.now();
-    const result = await this.withExclusive(async () => {
+    const result = await this.withShared(async () => {
       for (const item of prepared) {
         const current = this.findNoteRow(item.path);
         const unchanged = (current?.id ?? null) === (item.source?.id ?? null) &&
@@ -3026,9 +3096,8 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     // Longpoll and continuous feeds are driven by the Worker, which re-asks
     // after a change notification; here every feed answers immediately.
     const started = Date.now();
-    this.selectorFallbacks = 0;
-    this.selectorScanned = 0;
-    const batch = await this.changeBatch(options, since);
+    const stats = { scanned: 0, fallbacks: 0 };
+    const batch = await this.changeBatch(options, since, stats);
     const selectedAt = Date.now();
     const results = await this.changeResults(batch.rows, options);
     if (results.length < batch.rows.length) {
@@ -3036,7 +3105,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
       batch.pending = this.first<{count: number}>(`SELECT COUNT(*) AS count FROM docs WHERE updated_seq > ?`, batch.lastSeq)?.count ?? 0;
     }
     console.log("LiveSync performance", { phase: "changes", selected: results.length, pending: batch.pending,
-      scanned: this.selectorScanned, metadataFallbacks: this.selectorFallbacks, selectMs: selectedAt - started, hydrateMs: Date.now() - selectedAt });
+      scanned: stats.scanned, metadataFallbacks: stats.fallbacks, selectMs: selectedAt - started, hydrateMs: Date.now() - selectedAt });
     const idle = batch.rows.length === 0 && batch.lastSeq === since;
     return json(
       {
@@ -3048,52 +3117,195 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     );
   }
 
-  private async changeBatch(options: Record<string, unknown>, since: number): Promise<ChangeBatch> {
+  private async changeBatch(
+    options: Record<string, unknown>,
+    since: number,
+    stats: { scanned: number; fallbacks: number },
+  ): Promise<ChangeBatch> {
     const cap = boolParam(options.include_docs) || options.selector ? 128 : 5000;
     const limit = Math.min(Math.max(numberParam(options.limit, 1000), 1), cap);
     const selector = (options.selector ?? null) as Selector | null;
     const style = String(options.style ?? "main_only");
-    const scanLimit = selector ? Math.min(limit * 10, 5000) : limit;
+    const scanLimit = selector ? Math.min(Math.max(limit * 20, 1000), 5000) : limit;
     const rows: ChangeRow[] = [];
     let lastSeq = since;
 
     // The limit applies to matching rows, not scanned documents. In particular,
     // a run of chunks must not look like the end of a filtered replication.
     while (rows.length < limit) {
-      // Each document appears once, at its latest change (including when
-      // deleting a winning revision reveals an older winner).
-      const candidates = this.rows<ChangeRow>(
-        `SELECT updated_seq AS seq, id, winning_rev AS rev, deleted
-         FROM docs
-         WHERE updated_seq > ?
-         ORDER BY updated_seq
-         LIMIT ?`,
-        lastSeq,
-        scanLimit,
-      );
-      for (const row of candidates) {
-        this.selectorScanned++;
-        lastSeq = row.seq;
-        if (style === "all_docs") {
-          const leaves = this.rawLeafRevs(row.id);
-          const matching: RevRow[] = [];
-          for (const leaf of leaves) {
-            if (!selector || await this.matchesRevisionSelector(leaf, selector)) matching.push(leaf);
+      if (style === "all_docs") {
+        // Fetch candidate docs, their leaf revisions, and rev_metadata in one
+        // query without reading `revs.body` (only selector fallbacks read bodies).
+        const joined = this.rows<{
+          seq: number;
+          id: string;
+          winning_rev: string | null;
+          doc_deleted: number;
+          leaf_rev: string | null;
+          leaf_deleted: number | null;
+          soft_deleted: number | null;
+          path: string | null;
+          size: number | null;
+          mtime: number | null;
+          type: string | null;
+          has_metadata: number;
+        }>(
+          `SELECT c.seq, c.id, c.winning_rev, c.doc_deleted,
+                  r.rev AS leaf_rev, r.deleted AS leaf_deleted,
+                  m.soft_deleted, m.path, m.size, m.mtime, m.type,
+                  (m.id IS NOT NULL) AS has_metadata
+           FROM (
+             SELECT updated_seq AS seq, id, winning_rev, deleted AS doc_deleted
+             FROM docs
+             WHERE updated_seq > ?
+             ORDER BY updated_seq
+             LIMIT ?
+           ) c
+           LEFT JOIN revs r ON r.id = c.id
+             AND NOT EXISTS (
+               SELECT 1 FROM revs child WHERE child.id = r.id AND child.parent_rev = r.rev
+             )
+           LEFT JOIN rev_metadata m ON m.id = r.id AND m.rev = r.rev
+           ORDER BY c.seq, c.id`,
+          lastSeq,
+          scanLimit,
+        );
+        const grouped: Array<{
+          seq: number;
+          id: string;
+          rev: string;
+          deleted: number;
+          leaves: Array<{ rev: string; deleted: number; metadata: RevisionMetadata | null }>;
+        }> = [];
+        for (const item of joined) {
+          let group = grouped.at(-1);
+          if (!group || group.id !== item.id || group.seq !== item.seq) {
+            group = {
+              seq: item.seq,
+              id: item.id,
+              rev: item.winning_rev ?? "",
+              deleted: item.doc_deleted,
+              leaves: [],
+            };
+            grouped.push(group);
+          }
+          if (item.leaf_rev !== null) {
+            group.leaves.push({
+              rev: item.leaf_rev,
+              deleted: item.leaf_deleted ?? 0,
+              metadata: item.has_metadata
+                ? {
+                    soft_deleted: item.soft_deleted ?? 0,
+                    path: item.path,
+                    size: item.size,
+                    mtime: item.mtime,
+                    type: item.type,
+                  }
+                : null,
+            });
+          }
+        }
+        for (const doc of grouped) {
+          stats.scanned++;
+          lastSeq = doc.seq;
+          const matching: string[] = [];
+          for (const leaf of doc.leaves) {
+            if (
+              !selector ||
+              (await this.matchesCandidateSelector(
+                { id: doc.id, rev: leaf.rev, deleted: leaf.deleted },
+                leaf.metadata,
+                selector,
+                stats,
+              ))
+            ) {
+              matching.push(leaf.rev);
+            }
           }
           if (matching.length === 0) continue;
-          rows.push({ ...row, revs: matching.map((leaf) => leaf.rev) });
-        } else {
-          if (selector) {
-            const winning = this.rawWinningRow(row.id);
-            if (!winning || !await this.matchesRevisionSelector(winning, selector)) continue;
-          }
-          rows.push(row);
+          rows.push({ seq: doc.seq, id: doc.id, rev: doc.rev, deleted: doc.deleted, revs: matching });
+          if (rows.length === limit) break;
         }
-        if (rows.length === limit) break;
-      }
-      if (rows.length < limit && candidates.length < scanLimit) {
-        lastSeq = this.currentSeq();
-        break;
+        if (rows.length < limit && grouped.length < scanLimit) {
+          lastSeq = this.currentSeq();
+          break;
+        }
+      } else if (selector) {
+        const candidates = this.rows<{
+          seq: number;
+          id: string;
+          rev: string | null;
+          deleted: number;
+          soft_deleted: number | null;
+          path: string | null;
+          size: number | null;
+          mtime: number | null;
+          type: string | null;
+          has_metadata: number;
+        }>(
+          `SELECT d.updated_seq AS seq, d.id, d.winning_rev AS rev, d.deleted,
+                  m.soft_deleted, m.path, m.size, m.mtime, m.type,
+                  (m.id IS NOT NULL) AS has_metadata
+           FROM docs d
+           LEFT JOIN rev_metadata m ON m.id = d.id AND m.rev = d.winning_rev
+           WHERE d.updated_seq > ?
+           ORDER BY d.updated_seq
+           LIMIT ?`,
+          lastSeq,
+          scanLimit,
+        );
+        for (const row of candidates) {
+          stats.scanned++;
+          lastSeq = row.seq;
+          if (!row.rev) continue;
+          const metadata: RevisionMetadata | null = row.has_metadata
+            ? {
+                soft_deleted: row.soft_deleted ?? 0,
+                path: row.path,
+                size: row.size,
+                mtime: row.mtime,
+                type: row.type,
+              }
+            : null;
+          if (
+            !(await this.matchesCandidateSelector(
+              { id: row.id, rev: row.rev, deleted: row.deleted },
+              metadata,
+              selector,
+              stats,
+            ))
+          ) {
+            continue;
+          }
+          rows.push({ seq: row.seq, id: row.id, rev: row.rev, deleted: row.deleted });
+          if (rows.length === limit) break;
+        }
+        if (rows.length < limit && candidates.length < scanLimit) {
+          lastSeq = this.currentSeq();
+          break;
+        }
+      } else {
+        // Each document appears once, at its latest change (including when
+        // deleting a winning revision reveals an older winner).
+        const candidates = this.rows<ChangeRow>(
+          `SELECT updated_seq AS seq, id, winning_rev AS rev, deleted
+           FROM docs
+           WHERE updated_seq > ?
+           ORDER BY updated_seq
+           LIMIT ?`,
+          lastSeq,
+          scanLimit,
+        );
+        for (const row of candidates) {
+          stats.scanned++;
+          lastSeq = row.seq;
+          rows.push(row);
+          if (rows.length === limit) break;
+        }
+        if (rows.length < limit && candidates.length < scanLimit) {
+          lastSeq = this.currentSeq();
+          break;
+        }
       }
     }
     return {
@@ -3106,12 +3318,18 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     };
   }
 
-  private async matchesRevisionSelector(row: RevRow, selector: Selector): Promise<boolean> {
-    const metadata = this.first<RevisionMetadata>(`SELECT * FROM rev_metadata WHERE id = ? AND rev = ?`, row.id, row.rev);
+  private async matchesCandidateSelector(
+    row: { id: string; rev: string; deleted: number },
+    metadata: RevisionMetadata | null,
+    selector: Selector,
+    stats: { scanned: number; fallbacks: number },
+  ): Promise<boolean> {
     const matched = matchesMetadata(row, metadata, selector);
     if (matched !== undefined) return matched;
-    this.selectorFallbacks++;
-    return matchesSelector(await this.publicDoc(row), selector);
+    stats.fallbacks++;
+    const full = this.rawRevRow(row.id, row.rev);
+    if (!full) return false;
+    return matchesSelector(await this.publicDoc(full), selector);
   }
 
   private async changeResults(rows: ChangeRow[], options: Record<string, unknown>): Promise<Record<string, unknown>[]> {

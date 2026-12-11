@@ -44,7 +44,7 @@ function setup(enabled = true, retentionMs = 0) {
   }));
   const put = (docs: unknown[]) => request("/_bulk_docs", { docs, new_edits: false });
   const status = async () => (await request("/internal/chunk-storage")).json() as Promise<ChunkStorageStatus>;
-  return { database, bindings, bucket, objects, request, put, status, raw: (request: Request) => vault.fetch(request),
+  return { database, storage, bindings, bucket, objects, request, put, status, raw: (request: Request) => vault.fetch(request),
     restart() { vault = new Vault(ctx, env); },
     async tick() { alarm = null; await vault.alarm(); },
     async create() { await request("/", undefined, "PUT"); },
@@ -179,6 +179,70 @@ describe("R2 chunk body storage", () => {
     const responses = await Promise.all([t.put([leaf("h:1")]), t.put([leaf("h:2")])]);
     expect(responses.map(r => r.status)).toEqual([200, 200]);
     expect(t.database.prepare("SELECT seq FROM changes ORDER BY seq").all()).toEqual([{ seq: 1 }, { seq: 2 }]);
+  });
+
+  it("allows concurrent chunk reads and _local checkpoints while serializing writes in FIFO order", async () => {
+    const t = setup(); await t.create();
+    await t.put([leaf("h:1", "あ".repeat(400)), leaf("h:2", "い".repeat(400))]);
+
+    const gates = new Map<string, () => void>();
+    const started: string[] = [];
+    const realGet = t.bucket.get.getMockImplementation()!;
+    t.bucket.get.mockImplementation(async (key: string) => {
+      started.push(key);
+      await new Promise<void>((resolve) => { gates.set(key, resolve); });
+      return realGet(key);
+    });
+
+    const read1 = t.request("/_all_docs", { keys: ["h:1"], include_docs: true });
+    const read2 = t.request("/_all_docs", { keys: ["h:2"], include_docs: true });
+    // Yield so both readers reach R2 get concurrently.
+    await new Promise((r) => setTimeout(r, 10));
+    expect(started).toHaveLength(2);
+
+    // _local checkpoint writes share the read lock and do not stall behind R2 chunk reads.
+    const checkpoint = await t.request("/_local/cp1", { last_seq: 2 }, "PUT");
+    expect(checkpoint.status).toBe(200);
+
+    // A write arriving while readers are active waits for them, and a reader behind the write waits for the write.
+    let writeDone = false;
+    let read3Done = false;
+    const write = t.put([leaf("h:3", "small")]).then((res) => { writeDone = true; return res; });
+    // Let the write finish reading its request body and enter the lock queue first.
+    await new Promise((r) => setTimeout(r, 10));
+    const read3 = t.request("/h:3").then((res) => { read3Done = true; return res; });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(writeDone).toBe(false);
+    expect(read3Done).toBe(false);
+
+    for (const release of gates.values()) release();
+    const [r1, r2, w, r3] = await Promise.all([read1, read2, write, read3]);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(w.status).toBe(200);
+    expect(r3.status).toBe(200);
+    expect(await r3.json()).toMatchObject({ _id: "h:3", data: "small" });
+  });
+
+  it("scans filtered all_docs _changes in batched SQL without N+1 queries and keeps conflict leaves", async () => {
+    const t = setup(); await t.create();
+    const docs = [
+      ...Array.from({ length: 120 }, (_, i) => leaf(`h:${i}`, "small")),
+      { _id: "conflicted.md", _rev: "1-a", path: "conflicted.md", type: "plain", children: ["h:0"] },
+      { _id: "conflicted.md", _rev: "1-b", path: "conflicted.md", type: "plain", children: ["h:1"] },
+      { _id: "note.md", _rev: "1-n", path: "note.md", type: "plain", children: ["h:2"] },
+    ];
+    await t.put(docs);
+
+    const execSpy = vi.spyOn(t.storage.sql, "exec");
+    const response = await t.request("/_changes?style=all_docs", { selector: { type: { $ne: "leaf" } } });
+    expect(response.status).toBe(200);
+    const body = await response.json() as { results: Array<{ id: string; changes: Array<{ rev: string }> }> };
+    expect(body.results.map((r) => r.id)).toEqual(["conflicted.md", "note.md"]);
+    expect(body.results[0]!.changes.map((c) => c.rev).sort()).toEqual(["1-a", "1-b"]);
+    // Without N+1 queries, scanning 122 docs takes only a handful of SQL statements.
+    expect(execSpy.mock.calls.length).toBeLessThan(15);
+    execSpy.mockRestore();
   });
 
   it("does not expose migration to unauthenticated internal calls", async () => {
