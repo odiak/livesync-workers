@@ -110,12 +110,14 @@ describe("chunk garbage collection", () => {
     expect((await t.request("/h:e")).status).toBe(200);
     const changes = await (await t.request("/_changes")).json() as { results: Array<{ id: string; deleted?: boolean }> };
     expect(changes.results.filter(c => c.deleted).map(c => c.id)).toEqual(["h:d"]);
-    // On-demand chunk clients pull with `{ type: { $ne: "leaf" } }` and must not receive chunk tombstones.
+    // Filtered _changes (`{ type: { $ne: "leaf" } }`) skips live chunks, while still delivering
+    // bare GC chunk tombstones so `readChunksOnline` clients evict stale local chunks and re-upload
+    // if the same content is later re-added.
     const filtered = await (await t.request("/_changes?style=all_docs", { selector: { type: { $ne: "leaf" } } })).json() as {
       results: Array<{ id: string; deleted?: boolean }>;
     };
-    expect(filtered.results.map(c => c.id)).not.toContain("h:d");
-    expect(filtered.results.map(c => c.id)).toEqual(["one.md", "held.md", "two.md"]);
+    expect(filtered.results.map(c => c.id)).toEqual(["one.md", "held.md", "two.md", "h:d"]);
+    expect(filtered.results.find(c => c.id === "h:d")?.deleted).toBe(true);
     expect(await (await t.request("/internal/op", { op: "readNote", path: "one.md" })).json()).toEqual({ content: "aaa" + large });
 
     // Compaction unreferenced the object; maintenance deletes it.
@@ -259,58 +261,5 @@ describe("chunk garbage collection", () => {
     expect(second.status.orphans.count).toBe(0);
     expect((await t.request("/internal/chunk-gc", { action: "purge" })).status).toBe(400);
     expect((await t.gc({ action: "collect", graceMs: 0 })).collected?.count).toBe(0);
-  });
-
-  it("migrates legacy untyped chunk tombstones without tagging uppercase H: or typed/path tombstones", async () => {
-    const t = setup();
-    await t.create();
-    // Simulate a pre-v5 vault with a bare chunk tombstone, an uppercase H: note tombstone,
-    // a typed/path deletion under h:, and a regular deleted file tombstone.
-    await t.put([
-      note("keep.md", ["h:keep"]),
-      leaf("h:keep", "keep"),
-      { _id: "h:legacy-dead", _rev: "2-dead", _deleted: true },
-      { _id: "H:weekly.md", _rev: "2-upper", _deleted: true },
-      { _id: "h:custom-typed", _rev: "2-custom", _deleted: true, type: "custom" },
-      { _id: "h:has-path", _rev: "2-path", _deleted: true, path: "h:has-path" },
-      { _id: "gone.md", _rev: "2-gone", _deleted: true },
-    ]);
-    // Also simulate a row whose rev_metadata was absent despite having custom type/path in body.
-    t.database.prepare("DELETE FROM rev_metadata WHERE id IN ('h:custom-typed', 'h:has-path')").run();
-    t.database.prepare("DELETE FROM _sql_schema_migrations WHERE id >= 5").run();
-    // Re-open the DO against the same SQLite database to run migration v5.
-    const env = testEnv({ FTS_BUCKET: memoryBucket().bucket, semanticSearch: false });
-    class ReopenedVault extends LiveSyncVaultDO<typeof env> {
-      protected host() { return testHost(env); }
-      protected bindings() { return t.bindings; }
-    }
-    const reopened = new ReopenedVault({ storage: t.storage, id: { name: "tenant:vault" } } as unknown as DurableObjectState, env);
-    const req = (path: string, body?: unknown) => reopened.fetch(new Request(`https://db${path}`, {
-      method: body === undefined ? "GET" : "POST",
-      headers: { "Content-Type": "application/json", [INTERNAL_SECRET_HEADER]: TEST_SECRET },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    }));
-    const filtered = await (await req("/_changes?style=all_docs", { selector: { type: { $ne: "leaf" } } })).json() as {
-      results: Array<{ id: string; deleted?: boolean }>;
-    };
-    expect(filtered.results.map(r => r.id)).toEqual([
-      "keep.md",
-      "H:weekly.md",
-      "h:custom-typed",
-      "h:has-path",
-      "gone.md",
-    ]);
-    // Absent metadata rows for non-chunk tombstones must not be synthesized as type='leaf'.
-    expect(
-      t.database.prepare("SELECT id, type FROM rev_metadata WHERE id IN ('h:custom-typed', 'h:has-path')").all(),
-    ).toEqual([]);
-    const unfiltered = await (await req("/_changes")).json() as { results: Array<{ id: string; deleted?: boolean }> };
-    expect(unfiltered.results.filter(r => r.deleted).map(r => r.id)).toEqual([
-      "h:legacy-dead",
-      "H:weekly.md",
-      "h:custom-typed",
-      "h:has-path",
-      "gone.md",
-    ]);
   });
 });

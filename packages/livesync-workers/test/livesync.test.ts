@@ -382,7 +382,7 @@ describe("LiveSync revision body chunking", () => {
 
     expect(columns.some((column) => column.name === "body_chunked")).toBe(true);
     expect(columns.some((column) => column.name === "body_available")).toBe(true);
-    expect(migrations).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }]);
+    expect(migrations).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }]);
   });
 
   it("resumes a migration when the column exists before its migration record", () => {
@@ -396,7 +396,7 @@ describe("LiveSync revision body chunking", () => {
     ).all();
 
     expect(columns.filter((column) => column.name === "body_available")).toHaveLength(1);
-    expect(migrations).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }]);
+    expect(migrations).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }]);
   });
 
   it("backfills logical deletion metadata for inline and chunked revisions", async () => {
@@ -410,7 +410,7 @@ describe("LiveSync revision body chunking", () => {
       .toEqual({ body_chunked: 1 });
     // Model a pre-schema-4 object, then recreate it as eviction/upgrade would.
     database.exec("ALTER TABLE rev_metadata DROP COLUMN soft_deleted");
-    database.exec("DELETE FROM _sql_schema_migrations WHERE id >= 4");
+    database.exec("DELETE FROM _sql_schema_migrations WHERE id = 4");
     new TestVaultDO({ storage } as unknown as DurableObjectState, testEnv());
     expect(database.prepare("SELECT id, soft_deleted FROM rev_metadata ORDER BY id").all())
       .toEqual([{ id: "inline", soft_deleted: 1 }, { id: "large", soft_deleted: 1 }, { id: "live", soft_deleted: 0 }]);
@@ -439,7 +439,7 @@ describe("LiveSync revision body chunking", () => {
 
     const reopened = new TestVaultDO({ storage } as unknown as DurableObjectState, testEnv());
     expect(database.prepare(`SELECT id FROM _sql_schema_migrations ORDER BY id`).all())
-      .toEqual([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }]);
+      .toEqual([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }]);
     expect(database.prepare(`SELECT rev, parent_rev, body_available FROM revs WHERE id = 'n' ORDER BY gen`).all())
       .toEqual([
         { rev: "1-a", parent_rev: null, body_available: 1 },

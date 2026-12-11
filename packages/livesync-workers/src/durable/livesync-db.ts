@@ -768,50 +768,6 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
         sql.exec(`INSERT INTO _sql_schema_migrations (id) VALUES (4)`);
       });
     }
-    if (schemaVersion < 5) {
-      // Chunk GC previously wrote bare tombstones without `type: "leaf"`, which
-      // slipped past `{ type: { $ne: "leaf" } }` used by on-demand chunk clients.
-      // Tag existing untyped, pathless `h:` tombstones so filtered _changes skips
-      // them without touching case-sensitive `H:` or normal note tombstones.
-      const chunkTombstoneFilter = `r.deleted = 1
-             AND r.id GLOB 'h:*'
-             AND r.body_chunked = 0
-             AND r.body_available = 1
-             AND json_extract(r.body, '$.type') IS NULL
-             AND json_extract(r.body, '$.path') IS NULL
-             AND NOT EXISTS (SELECT 1 FROM rev_metadata pm WHERE pm.id = r.id AND pm.path IS NOT NULL)`;
-      this.ctx.storage.transactionSync(() => {
-        sql.exec(
-          `UPDATE rev_metadata
-           SET type = 'leaf'
-           WHERE id GLOB 'h:*'
-             AND type IS NULL
-             AND path IS NULL
-             AND EXISTS (
-               SELECT 1 FROM revs r
-               WHERE r.id = rev_metadata.id AND r.rev = rev_metadata.rev AND ${chunkTombstoneFilter}
-             )`,
-        );
-        sql.exec(
-          `INSERT OR IGNORE INTO rev_metadata (id, rev, path, size, mtime, type, soft_deleted)
-           SELECT r.id, r.rev, NULL, NULL, NULL, 'leaf', 0
-           FROM revs r
-           WHERE ${chunkTombstoneFilter}
-             AND NOT EXISTS (
-               SELECT 1 FROM revs child WHERE child.id = r.id AND child.parent_rev = r.rev
-             )`,
-        );
-        sql.exec(
-          `UPDATE revs
-           SET body = json_set(body, '$.type', 'leaf')
-           WHERE EXISTS (
-             SELECT 1 FROM revs r
-             WHERE r.id = revs.id AND r.rev = revs.rev AND ${chunkTombstoneFilter}
-           )`,
-        );
-        sql.exec(`INSERT INTO _sql_schema_migrations (id) VALUES (5)`);
-      });
-    }
     sql.exec(`
       CREATE TABLE IF NOT EXISTS index_state (
         path TEXT PRIMARY KEY,
@@ -2988,11 +2944,12 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     ].filter((chunk, index, all) => all.findIndex((other) => other.id === chunk.id) === index);
     const chunks: OrphanChunk[] = [];
     for (const chunk of dueChunks.slice(0, options.limit)) {
-      // Keep `type: "leaf"` on chunk tombstones so clients pulling with
-      // `{ type: { $ne: "leaf" } }` (readChunksOnline) do not replicate thousands
-      // of deleted chunk markers they never stored; full-sync clients pull without
-      // a selector and still receive the tombstone.
-      const result = await this.insertRevision({ _id: chunk.id, _rev: chunk.rev, _deleted: true, type: "leaf" }, { newEdits: true });
+      // Write bare CouchDB tombstones (without `type: "leaf"`) so clients using
+      // `readChunksOnline` (`selector: { type: { $ne: "leaf" } }`) still receive
+      // the deletion and evict any locally cached copy of the chunk. Otherwise,
+      // LiveSync's DatabaseWriteLayer treats a stale local chunk as an existing
+      // 409 duplicate and skips re-uploading it when the same content is re-added.
+      const result = await this.insertRevision({ _id: chunk.id, _rev: chunk.rev, _deleted: true }, { newEdits: true });
       if (result.ok) chunks.push(chunk);
     }
     if (files.length > 0 || chunks.length > 0) {
