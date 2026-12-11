@@ -161,6 +161,13 @@ function createServerFixture() {
       alarm = null;
       await vault.alarm();
     },
+    async close() {
+      try {
+        await remote.close();
+      } finally {
+        database.close();
+      }
+    },
   };
 }
 
@@ -208,20 +215,24 @@ async function softDeleteNote(db: PouchDatabase, path: string, now: number): Pro
   });
 }
 
-async function snapshotDatabase(db: PouchDatabase): Promise<Record<string, {
-  rev: string;
-  deleted: boolean;
-  softDeleted: boolean;
-  type: unknown;
-  path: unknown;
-  children: unknown;
-  data: unknown;
-  conflicts: string[];
-}>> {
-  const all = await db.allDocs({ include_docs: true, conflicts: true });
-  const out: Record<string, {
+async function snapshotDatabase(db: PouchDatabase): Promise<{
+  docs: Record<string, {
     rev: string;
-    deleted: boolean;
+    softDeleted: boolean;
+    type: unknown;
+    path: unknown;
+    children: unknown;
+    data: unknown;
+    conflicts: string[];
+  }>;
+  revisions: Record<string, { deleted: boolean; revs: string[] }>;
+}> {
+  const [all, changes] = await Promise.all([
+    db.allDocs({ include_docs: true, conflicts: true }),
+    db.changes({ style: "all_docs", since: 0 }),
+  ]);
+  const docs: Record<string, {
+    rev: string;
     softDeleted: boolean;
     type: unknown;
     path: unknown;
@@ -231,9 +242,8 @@ async function snapshotDatabase(db: PouchDatabase): Promise<Record<string, {
   }> = {};
   for (const row of all.rows) {
     if (!row.id || !row.doc) continue;
-    out[row.id] = {
+    docs[row.id] = {
       rev: row.doc._rev ?? "",
-      deleted: row.doc._deleted === true,
       softDeleted: row.doc.deleted === true,
       type: row.doc.type ?? null,
       path: row.doc.path ?? null,
@@ -242,7 +252,14 @@ async function snapshotDatabase(db: PouchDatabase): Promise<Record<string, {
       conflicts: [...(row.doc._conflicts ?? [])].sort(),
     };
   }
-  return out;
+  const revisions: Record<string, { deleted: boolean; revs: string[] }> = {};
+  for (const row of changes.results) {
+    revisions[row.id] = {
+      deleted: row.deleted === true,
+      revs: row.changes.map((c) => c.rev).sort(),
+    };
+  }
+  return { docs, revisions };
 }
 
 afterEach(() => vi.useRealTimers());
@@ -409,31 +426,50 @@ describe("real PouchDB replication compatibility", () => {
       // Phase 4: Full-sync client (no selector) catches up, receives chunk tombstones, and restores locally.
       await backup.replicate.from(server.remote, { batch_size: 25 });
       const backupSnap = await snapshotDatabase(backup);
-      for (const [, entry] of Object.entries(backupSnap)) {
+      for (const [, entry] of Object.entries(backupSnap.docs)) {
         expect(entry.conflicts).toEqual([]);
       }
-      const backupLiveNotes = Object.values(backupSnap).filter((d) => d.type === "plain" && !d.softDeleted && !d.deleted);
+      const backupLiveNotes = Object.values(backupSnap.docs).filter((d) => d.type === "plain" && !d.softDeleted);
       expect(backupLiveNotes.map((d) => String(d.path)).sort()).toEqual([...expected.keys()].sort());
       for (const note of backupLiveNotes) {
-        const text = ((note.children as string[]) ?? []).map((id) => String(backupSnap[id]?.data)).join("");
+        const text = ((note.children as string[]) ?? []).map((id) => String(backupSnap.docs[id]?.data)).join("");
         expect(text).toBe(expected.get(String(note.path)));
       }
-      // Collected orphan chunks that were not subsequently recreated were tombstoned on the full-sync client too,
-      // while any shared chunk that was recreated later converged cleanly without conflicts.
+      // Collected orphan chunks that were not subsequently recreated were replicated as tombstones with
+      // matching deletion revisions on both backup (full sync) and phone (readChunksOnline), while any
+      // shared chunk recreated later converged cleanly without conflicts.
       const neededChunkSet = new Set(neededChunks);
-      const stillTombstoned = [...collectedChunkIds].filter((id) => !neededChunkSet.has(id));
-      const resurrected = [...collectedChunkIds].filter((id) => neededChunkSet.has(id));
+      const stillTombstoned = [...collectedChunkIds].filter((id) => !neededChunkSet.has(id)).sort();
+      const resurrected = [...collectedChunkIds].filter((id) => neededChunkSet.has(id)).sort();
       expect(stillTombstoned.length).toBeGreaterThan(20);
       expect(resurrected.length).toBeGreaterThan(0);
-      for (const id of stillTombstoned) {
-        await expect(backup.get(id)).rejects.toMatchObject({ status: 404 });
+
+      const [serverTombstones, backupTombstones, phoneTombstones] = await Promise.all([
+        server.remote.allDocs({ keys: stillTombstoned }),
+        backup.allDocs({ keys: stillTombstoned }),
+        phone.allDocs({ keys: stillTombstoned }),
+      ]);
+      const expectedTombstoneRevs = new Map<string, string>();
+      for (const row of serverTombstones.rows) {
+        expect(row.error).toBeUndefined();
+        expect(row.value?.deleted).toBe(true);
+        expect(typeof row.value?.rev).toBe("string");
+        expectedTombstoneRevs.set(row.key, row.value!.rev);
+      }
+      for (const clientTombstones of [backupTombstones, phoneTombstones]) {
+        expect(clientTombstones.rows.map((r) => r.key)).toEqual(stillTombstoned);
+        for (const row of clientTombstones.rows) {
+          expect(row.error).toBeUndefined();
+          expect(row.value?.deleted).toBe(true);
+          expect(row.value?.rev).toBe(expectedTombstoneRevs.get(row.key));
+        }
       }
       for (const id of resurrected) {
         const doc = await backup.get(id);
         expect(doc.data).toBe(chunkMap.get(id));
       }
     } finally {
-      await Promise.all([pc.destroy(), phone.destroy(), backup.destroy(), server.remote.close()]);
+      await Promise.allSettled([pc.destroy(), phone.destroy(), backup.destroy(), server.close()]);
     }
   });
 
@@ -555,11 +591,11 @@ describe("real PouchDB replication compatibility", () => {
           carol: await snapshotDatabase(carol),
         };
       } finally {
-        await Promise.all([
+        await Promise.allSettled([
           alice.destroy(),
           bob.destroy(),
           carol.destroy(),
-          refServer ? refServer.destroy() : workersServer!.remote.close(),
+          refServer ? refServer.destroy() : workersServer!.close(),
         ]);
       }
     }
@@ -576,13 +612,15 @@ describe("real PouchDB replication compatibility", () => {
     expect(actual.stats.compactions).toBeGreaterThan(0);
     expect(actual.stats.filteredSyncs).toBeGreaterThan(0);
 
-    // Server, Alice, and Bob must match the reference PouchDB server down to every rev and conflict set.
+    // Server, Alice, and Bob must match the reference PouchDB server down to every live doc,
+    // tombstone deletion flag, and leaf revision set (including conflict-resolution tombstones).
     expect(actual.central).toEqual(reference.central);
     expect(actual.alice).toEqual(reference.alice);
     expect(actual.bob).toEqual(reference.bob);
     // Carol (filtered on-demand client) must also match the reference PouchDB filtered replication identically.
     expect(actual.carol).toEqual(reference.carol);
-    // Confirm Carol never received leaf chunks.
-    expect(Object.keys(actual.carol).filter((id) => id.startsWith("h:"))).toEqual([]);
+    // Confirm Carol never received live leaf chunks or chunk revisions.
+    expect(Object.keys(actual.carol.docs).filter((id) => id.startsWith("h:"))).toEqual([]);
+    expect(Object.keys(actual.carol.revisions).filter((id) => id.startsWith("h:"))).toEqual([]);
   });
 });

@@ -128,7 +128,11 @@ chunkGc: { every: 7 * 86_400_000, graceMs: 7 * 86_400_000, deletedFilesGraceMs: 
 
 With it, the object's alarm scans and collects once per `every` (default 7
 days) in passes of 1000, re-arming itself between runs; the first run on a
-vault only records, since grace periods start at the first sighting. A device
-that stays offline longer than `graceMs` with unsynced files whose chunks
-happen to match collected ones will re-upload them, as with LiveSync's own
-chunk cleanup; keep the period longer than your longest expected offline gap.
+vault only records, since grace periods start at the first sighting. Once a
+device pulls the GC tombstones, recreating the same content re-uploads its
+chunks cleanly. However, if a device stays offline longer than `graceMs` and
+reuses a chunk it already had locally before pulling the GC tombstone,
+LiveSync's local write layer treats the existing local chunk as a duplicate
+(HTTP 409) and skips re-uploading it, leaving that note referencing a deleted
+chunk on the server. Keep `graceMs` longer than your longest expected offline
+gap.

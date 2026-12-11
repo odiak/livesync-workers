@@ -121,20 +121,21 @@ function mulberry32(seed) {
 }
 async function inspectLocalPouch(cliInfo, dbRoot) {
   const entries = await readdir(dbRoot, { withFileTypes: true });
-  let levelDbPath = null;
+  const candidates = [];
   for (const entry of entries) {
-    if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+    if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name.includes('-mrview-')) continue;
     const candidate = join(dbRoot, entry.name);
     const hasCurrent = await access(join(candidate, 'CURRENT')).then(() => true, () => false);
-    if (hasCurrent) {
-      levelDbPath = candidate;
-      break;
-    }
+    if (hasCurrent) candidates.push(candidate);
   }
-  assert.ok(levelDbPath, `Expected LevelDB directory under ${dbRoot}`);
+  assert.equal(
+    candidates.length,
+    1,
+    `Expected exactly one primary LevelDB directory under ${dbRoot}, found: ${candidates.join(', ')}`,
+  );
   const req = createRequire(join(cliInfo.source, 'src/apps/cli/package.json'));
   const PouchDB = req('pouchdb-core').plugin(req('pouchdb-adapter-leveldb'));
-  const db = new PouchDB(levelDbPath);
+  const db = new PouchDB(candidates[0]);
   try {
     return await db.allDocs({ include_docs: true, conflicts: true });
   } finally {
@@ -304,6 +305,10 @@ try {
     }
     await sync(catchupWriter, catchupReader);
     for (const [path, bytes] of expected) await expectFile(catchupReader, path, bytes);
+    const initialBlob = expected.get('assets/blob-5.bin');
+    const initialBlobDoc = await (await backend.request('catchup', '/assets%2Fblob-5.bin')).json();
+    const initialBlobChunks = initialBlobDoc.children;
+    assert.ok(Array.isArray(initialBlobChunks) && initialBlobChunks.length > 1, 'Expected multi-chunk initial binary');
 
     // Phase 2: Leave catchupReader offline while catchupWriter accumulates randomized edits across 3 GC/compact rounds.
     for (let round = 0; round < 3; round += 1) {
@@ -343,6 +348,46 @@ try {
     assert.ok(stats.recreates > 0, 'Expected randomized recreates');
     assert.ok(stats.collectedChunks > 0, 'Expected GC to collect orphaned chunks');
 
+    // Explicitly verify that deleting and GC-collecting the initial multi-chunk binary tombstones
+    // its recorded chunk IDs on the server, and that re-adding the exact same bytes after pulling
+    // those tombstones re-uploads every chunk so both catchupReader and a fresh client read it back.
+    if (expected.has('assets/blob-5.bin')) {
+      await catchupWriter.run('rm', 'assets/blob-5.bin');
+      expected.delete('assets/blob-5.bin');
+      await sync(catchupWriter);
+    }
+    await backend.chunkGc('catchup', { action: 'scan' });
+    const blobCollect = await backend.chunkGc('catchup', {
+      action: 'collect',
+      graceMs: 0,
+      deletedFilesGraceMs: 0,
+    });
+    stats.collectedChunks += blobCollect.collected.count;
+    await backend.compact('catchup');
+    const tombstonedBlobChunks = await (
+      await backend.request('catchup', '/_all_docs', {
+        method: 'POST',
+        body: JSON.stringify({ keys: initialBlobChunks }),
+      })
+    ).json();
+    for (const row of tombstonedBlobChunks.rows) {
+      assert.equal(row.value?.deleted, true, `Expected GC tombstone on server for chunk ${row.key}`);
+    }
+    await sync(catchupWriter);
+    await fixture(catchupWriter, 'assets/blob-5.bin', initialBlob);
+    expected.set('assets/blob-5.bin', initialBlob);
+    await sync(catchupWriter);
+    const restoredBlobChunks = await (
+      await backend.request('catchup', '/_all_docs', {
+        method: 'POST',
+        body: JSON.stringify({ keys: initialBlobChunks }),
+      })
+    ).json();
+    for (const row of restoredBlobChunks.rows) {
+      assert.equal(row.error, undefined, `Expected restored chunk ${row.key} on server`);
+      assert.notEqual(row.value?.deleted, true, `Expected restored chunk ${row.key} not to be deleted`);
+    }
+
     // Phase 3: Long-idle readChunksOnline reader catches up in one sync.
     await sync(catchupReader);
 
@@ -368,13 +413,19 @@ try {
       }
     }
     const localFinal = await inspectLocalPouch(cli, catchupReader.db);
+    const localLivePaths = new Set();
     for (const row of localFinal.rows) {
       if (row.id !== 'obsydian_livesync_version') {
         assert.deepEqual(row.doc?._conflicts ?? [], [], `No final local conflict on ${row.id}`);
       }
       if (row.id.startsWith('h:')) {
         assert.ok(liveRemoteChunks.has(row.id), `Locally cached chunk ${row.id} must belong to a live file`);
+      } else if (row.doc && row.doc.deleted !== true && typeof row.doc.path === 'string') {
+        localLivePaths.add(row.doc.path);
       }
+    }
+    for (const livePath of expected.keys()) {
+      assert.ok(localLivePaths.has(livePath), `Expected live note ${livePath} in local PouchDB`);
     }
 
     // A brand-new client with an empty local DB can also read every live file (proving recreated chunks exist on server).
@@ -385,7 +436,7 @@ try {
       if (bytes) await expectFile(freshCatchup, path, bytes);
       else await expectMissing(freshCatchup, path);
     }
-    result.longIdleCatchup = { ...stats, liveFiles: expected.size };
+    result.longIdleCatchup = { ...stats, liveFiles: expected.size, reUploadedBlobChunks: initialBlobChunks.length };
   });
   result.status = 'passed';
 } catch (error) {
