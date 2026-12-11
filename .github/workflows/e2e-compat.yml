@@ -1,0 +1,131 @@
+name: LiveSync CLI Compatibility Matrix
+
+on:
+  schedule:
+    # Weekly Monday 03:00 UTC (12:00 JST). Skips the pinned matrix if `main` has
+    # not changed since the last successful scheduled run, and skips canary when
+    # upstream has no newer release tag than `test/e2e/cli-versions.json`.
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      cli_version:
+        description: 'Optional single obsidian-livesync tag to test (empty runs all pinned versions)'
+        required: false
+        default: ''
+        type: string
+      allow_unpinned:
+        description: 'Allow testing an unpinned tag specified in cli_version'
+        required: false
+        default: false
+        type: boolean
+      run_canary:
+        description: 'Also test the latest upstream release if newer than pinned versions'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: livesync-e2e-compat-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    name: Plan compatibility matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run_matrix: ${{ steps.plan.outputs.run_matrix }}
+      versions: ${{ steps.plan.outputs.versions }}
+      allow_unpinned: ${{ steps.plan.outputs.allow_unpinned }}
+      run_canary: ${{ steps.plan.outputs.run_canary }}
+      canary_version: ${{ steps.plan.outputs.canary_version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - id: plan
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_CLI_VERSION: ${{ inputs.cli_version }}
+          INPUT_ALLOW_UNPINNED: ${{ inputs.allow_unpinned }}
+          INPUT_RUN_CANARY: ${{ inputs.run_canary }}
+        run: node test/e2e/compat-matrix.mjs
+
+  cli-matrix:
+    name: Official LiveSync CLI (${{ matrix.version }})
+    needs: discover
+    if: needs.discover.outputs.run_matrix == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJson(needs.discover.outputs.versions) }}
+    env:
+      WRANGLER_SEND_METRICS: 'false'
+      LIVESYNC_CLI_VERSION: ${{ matrix.version }}
+      LIVESYNC_CLI_ALLOW_UNPINNED: ${{ needs.discover.outputs.allow_unpinned }}
+      LIVESYNC_CLI_EVIDENCE_DIR: .local/e2e/cli-evidence
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run test:e2e:cli
+      - name: Upload CLI compatibility evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: official-cli-compat-${{ matrix.version }}
+          include-hidden-files: true
+          path: |
+            .local/e2e/cli-evidence/result.json
+            .local/e2e/cli-evidence/official-cli-build.json
+            .local/e2e/cli-evidence/official-cli-build.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  cli-canary:
+    name: Upstream canary (${{ needs.discover.outputs.canary_version }})
+    needs: discover
+    if: needs.discover.outputs.run_canary == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      WRANGLER_SEND_METRICS: 'false'
+      LIVESYNC_CLI_VERSION: ${{ needs.discover.outputs.canary_version }}
+      LIVESYNC_CLI_ALLOW_UNPINNED: '1'
+      LIVESYNC_CLI_EVIDENCE_DIR: .local/e2e/cli-evidence
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run test:e2e:cli
+      - name: Upload canary evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: official-cli-canary-${{ needs.discover.outputs.canary_version }}
+          include-hidden-files: true
+          path: |
+            .local/e2e/cli-evidence/result.json
+            .local/e2e/cli-evidence/official-cli-build.json
+            .local/e2e/cli-evidence/official-cli-build.log
+          if-no-files-found: warn
+          retention-days: 14

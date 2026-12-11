@@ -9,10 +9,11 @@ import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { checkFastFetch } from './fast-fetch.mjs';
-import { prepareCli } from './prepare-cli.mjs';
+import { prepareCli, resolveCliSpec } from './prepare-cli.mjs';
 import { startBackend } from './backend.mjs';
 const exec = promisify(execFile);
-const evidence = resolve('.local/e2e/cli-evidence');
+const cliSpec = resolveCliSpec();
+const evidence = cliSpec.evidence;
 await mkdir(evidence, { recursive: true });
 const lockPath = join(evidence, 'running.lock');
 const lock = await open(lockPath, 'wx').catch((error) => {
@@ -148,9 +149,13 @@ async function step(name, operation) {
   console.log(`PASS ${name}`);
 }
 try {
-  cli = await prepareCli();
+  cli = await prepareCli(cliSpec);
   result.officialCli = cli.receipt;
-  assert.equal(cli.receipt.sharedCore, '0.8.1');
+  if (cli.expectedSharedCore) {
+    assert.equal(cli.receipt.sharedCore, cli.expectedSharedCore);
+  } else {
+    assert.ok(cli.receipt.sharedCore, 'Expected @vrtmrz/livesync-commonlib version in build receipt');
+  }
   directory = await mkdtemp(join(tmpdir(), 'livesync-cli-workers-e2e-'));
   backend = await startBackend();
   await step('Fast Fetch receives concurrent writes and resumes from its durable checkpoint',

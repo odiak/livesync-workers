@@ -1,12 +1,48 @@
+import { readFileSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+
 const exec = promisify(execFile);
-export const CLI_COMMIT = '43cc575f90106cc301e2a3264356bef7b531311c';
-export async function prepareCli() {
-  const source = resolve(process.env.LIVESYNC_CLI_SOURCE ?? '.local/e2e/livesync-cli-1.0.53');
-  const evidence = resolve('.local/e2e/cli-evidence');
+const CLI_VERSIONS_MANIFEST = JSON.parse(readFileSync(new URL('./cli-versions.json', import.meta.url), 'utf8'));
+
+export const CLI_VERSIONS = CLI_VERSIONS_MANIFEST.versions;
+export const DEFAULT_CLI_VERSION = CLI_VERSIONS_MANIFEST.default;
+export const CLI_COMMIT = CLI_VERSIONS[DEFAULT_CLI_VERSION].commit;
+
+export function resolveCliSpec(requestedVersion = process.env.LIVESYNC_CLI_VERSION) {
+  const requested = requestedVersion?.trim() || '';
+  const version = requested || DEFAULT_CLI_VERSION;
+  if (!/^[0-9A-Za-z._-]+$/.test(version) || version.includes('..')) {
+    throw new Error(`Invalid LIVESYNC_CLI_VERSION: ${version}`);
+  }
+  const pinned = CLI_VERSIONS[version] ?? null;
+  if (!pinned && process.env.LIVESYNC_CLI_ALLOW_UNPINNED !== '1') {
+    const known = Object.keys(CLI_VERSIONS).join(', ');
+    throw new Error(
+      `Unpinned LIVESYNC_CLI_VERSION "${version}". Known pinned versions: ${known}. ` +
+        'Set LIVESYNC_CLI_ALLOW_UNPINNED=1 to test an unpinned upstream tag.',
+    );
+  }
+  const source = resolve(process.env.LIVESYNC_CLI_SOURCE ?? `.local/e2e/livesync-cli-${version}`);
+  const evidence = resolve(
+    process.env.LIVESYNC_CLI_EVIDENCE_DIR ?? (requested ? `.local/e2e/cli-evidence-${version}` : '.local/e2e/cli-evidence'),
+  );
+  return {
+    version,
+    pinned,
+    expectedCommit: pinned?.commit ?? null,
+    expectedSharedCore: pinned?.sharedCore ?? null,
+    source,
+    evidence,
+  };
+}
+
+export async function prepareCli(specOrVersion = process.env.LIVESYNC_CLI_VERSION) {
+  const spec =
+    specOrVersion && typeof specOrVersion === 'object' ? specOrVersion : resolveCliSpec(specOrVersion);
+  const { version, expectedCommit, expectedSharedCore, source, evidence } = spec;
   await mkdir(evidence, { recursive: true });
   const environment = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
   const run = async (command, args) =>
@@ -16,16 +52,22 @@ export async function prepareCli() {
     await mkdir(resolve('.local/e2e'), { recursive: true });
     await exec(
       'git',
-      ['clone', '--depth', '1', '--branch', '1.0.53', 'https://github.com/vrtmrz/obsidian-livesync.git', source],
-      { env: environment, timeout: 60_000 },
+      ['clone', '--depth', '1', '--branch', version, 'https://github.com/vrtmrz/obsidian-livesync.git', source],
+      { env: environment, timeout: 120_000 },
     );
   }
   const commit = (await run('git', ['rev-parse', 'HEAD'])).trim();
-  if (commit !== CLI_COMMIT || (await run('git', ['status', '--porcelain'])).trim())
-    throw new Error('Official CLI checkout must match the pinned clean 1.0.53 source');
+  const dirty = (await run('git', ['status', '--porcelain'])).trim();
+  if (dirty || (expectedCommit && commit !== expectedCommit)) {
+    throw new Error(
+      `Official CLI checkout at ${source} must match the clean ${version} source` +
+        (expectedCommit ? ` (expected ${expectedCommit}, got ${commit})` : ''),
+    );
+  }
   const receiptPath = join(evidence, 'official-cli-build.json');
   const receipt = JSON.parse(await readFile(receiptPath, 'utf8').catch(() => '{}'));
   if (
+    receipt.tag !== version ||
     receipt.commit !== commit ||
     receipt.source !== source ||
     !(await readFile(join(source, 'src/apps/cli/dist/index.cjs')).catch(() => null))
@@ -39,13 +81,19 @@ export async function prepareCli() {
     );
     await writeFile(
       receiptPath,
-      JSON.stringify({ source, commit, tag: '1.0.53', sharedCore: core.version, node: process.version }),
+      JSON.stringify({ source, commit, tag: version, sharedCore: core.version, node: process.version }),
     );
   }
   return {
+    version,
+    expectedSharedCore,
     source,
+    evidence,
     executable: join(source, 'src/apps/cli/dist/index.cjs'),
     receipt: JSON.parse(await readFile(receiptPath, 'utf8')),
   };
 }
-if (process.argv[1] === new URL(import.meta.url).pathname) console.log(JSON.stringify((await prepareCli()).receipt));
+
+if (process.argv[1] === new URL(import.meta.url).pathname) {
+  console.log(JSON.stringify((await prepareCli()).receipt));
+}
