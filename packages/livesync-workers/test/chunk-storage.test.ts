@@ -242,6 +242,16 @@ describe("R2 chunk body storage", () => {
     expect(body.results[0]!.changes.map((c) => c.rev).sort()).toEqual(["1-a", "1-b"]);
     // Without N+1 queries, scanning 122 docs takes only a handful of SQL statements.
     expect(execSpy.mock.calls.length).toBeLessThan(15);
+
+    // Small-limit filtered requests start with a proportional scan window instead of prefetching 1,000 docs.
+    execSpy.mockClear();
+    const smallPage = await t.request("/_changes?style=all_docs", {
+      limit: 1,
+      selector: { type: { $ne: "leaf" } },
+    });
+    expect(smallPage.status).toBe(200);
+    const scanCall = execSpy.mock.calls.find(([query]) => String(query).includes("FROM docs") && String(query).includes("LIMIT ?"));
+    expect(scanCall?.[2]).toBe(10);
     execSpy.mockRestore();
   });
 

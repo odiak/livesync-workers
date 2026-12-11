@@ -771,38 +771,43 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     if (schemaVersion < 5) {
       // Chunk GC previously wrote bare tombstones without `type: "leaf"`, which
       // slipped past `{ type: { $ne: "leaf" } }` used by on-demand chunk clients.
-      // Tag existing chunk tombstones so filtered _changes skips them without
-      // reading bodies.
+      // Tag existing untyped, pathless `h:` tombstones so filtered _changes skips
+      // them without touching case-sensitive `H:` or normal note tombstones.
+      const chunkTombstoneFilter = `r.deleted = 1
+             AND r.id GLOB 'h:*'
+             AND r.body_chunked = 0
+             AND r.body_available = 1
+             AND json_extract(r.body, '$.type') IS NULL
+             AND json_extract(r.body, '$.path') IS NULL
+             AND NOT EXISTS (SELECT 1 FROM rev_metadata pm WHERE pm.id = r.id AND pm.path IS NOT NULL)`;
       this.ctx.storage.transactionSync(() => {
-        sql.exec(
-          `UPDATE revs
-           SET body = json_set(body, '$.type', 'leaf')
-           WHERE deleted = 1
-             AND id LIKE 'h:%'
-             AND body_chunked = 0
-             AND body_available = 1
-             AND json_extract(body, '$.type') IS NULL`,
-        );
         sql.exec(
           `UPDATE rev_metadata
            SET type = 'leaf'
-           WHERE id LIKE 'h:%'
+           WHERE id GLOB 'h:*'
              AND type IS NULL
+             AND path IS NULL
              AND EXISTS (
                SELECT 1 FROM revs r
-               WHERE r.id = rev_metadata.id AND r.rev = rev_metadata.rev AND r.deleted = 1
+               WHERE r.id = rev_metadata.id AND r.rev = rev_metadata.rev AND ${chunkTombstoneFilter}
              )`,
         );
         sql.exec(
           `INSERT OR IGNORE INTO rev_metadata (id, rev, path, size, mtime, type, soft_deleted)
            SELECT r.id, r.rev, NULL, NULL, NULL, 'leaf', 0
            FROM revs r
-           WHERE r.deleted = 1
-             AND r.id LIKE 'h:%'
-             AND r.body_available = 1
+           WHERE ${chunkTombstoneFilter}
              AND NOT EXISTS (
                SELECT 1 FROM revs child WHERE child.id = r.id AND child.parent_rev = r.rev
              )`,
+        );
+        sql.exec(
+          `UPDATE revs
+           SET body = json_set(body, '$.type', 'leaf')
+           WHERE EXISTS (
+             SELECT 1 FROM revs r
+             WHERE r.id = revs.id AND r.rev = revs.rev AND ${chunkTombstoneFilter}
+           )`,
         );
         sql.exec(`INSERT INTO _sql_schema_migrations (id) VALUES (5)`);
       });
@@ -3126,7 +3131,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     const limit = Math.min(Math.max(numberParam(options.limit, 1000), 1), cap);
     const selector = (options.selector ?? null) as Selector | null;
     const style = String(options.style ?? "main_only");
-    const scanLimit = selector ? Math.min(Math.max(limit * 20, 1000), 5000) : limit;
+    let scanLimit = selector ? Math.min(limit * 10, 5000) : limit;
     const rows: ChangeRow[] = [];
     let lastSeq = since;
 
@@ -3230,6 +3235,9 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
           lastSeq = this.currentSeq();
           break;
         }
+        if (selector && rows.length < limit && scanLimit < 5000) {
+          scanLimit = Math.min(scanLimit * 2, 5000);
+        }
       } else if (selector) {
         const candidates = this.rows<{
           seq: number;
@@ -3284,6 +3292,9 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
           lastSeq = this.currentSeq();
           break;
         }
+        if (rows.length < limit && scanLimit < 5000) {
+          scanLimit = Math.min(scanLimit * 2, 5000);
+        }
       } else {
         // Each document appears once, at its latest change (including when
         // deleting a winning revision reveals an older winner).
@@ -3305,6 +3316,9 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
         if (rows.length < limit && candidates.length < scanLimit) {
           lastSeq = this.currentSeq();
           break;
+        }
+        if (rows.length < limit && scanLimit < 5000) {
+          scanLimit = Math.min(scanLimit * 2, 5000);
         }
       }
     }
