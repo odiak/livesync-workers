@@ -384,20 +384,21 @@ describe("real PouchDB replication compatibility", () => {
         selector: { type: { $ne: "leaf" } },
       });
 
-      // Live chunks must never be delivered to an on-demand client (only bare GC tombstones may pass
-      // `{ type: { $ne: "leaf" } }` so clients evict stale local chunks before future re-uploads).
-      const deliveredLiveChunkIds = server.seenChangesResponses
+      // Bare GC tombstones pass `{ type: { $ne: "leaf" } }` so clients evict stale local chunks before
+      // future re-uploads. The only live chunks an on-demand client receives are those created again
+      // after a collection: a client holding such a tombstone could not read the chunk otherwise.
+      const deliveredLiveChunkIds = [...new Set(server.seenChangesResponses
         .flatMap((res) => res.results)
         .filter((row) => row.id.startsWith("h:") && row.deleted !== true)
-        .map((row) => row.id);
-      expect(deliveredLiveChunkIds).toEqual([]);
+        .map((row) => row.id))].sort();
+      for (const id of deliveredLiveChunkIds) expect(collectedChunkIds.has(id)).toBe(true);
 
       // Verify phone has zero conflicts, exact live note set, and every note reconstructs via on-demand _all_docs.
       const phoneAll = await phone.allDocs({ include_docs: true, conflicts: true });
       const phoneLiveNotes = phoneAll.rows
         .filter((r) => r.doc && r.doc.type === "plain" && r.doc.deleted !== true)
         .map((r) => r.doc!);
-      expect(phoneAll.rows.filter((r) => r.id?.startsWith("h:"))).toEqual([]);
+      expect(phoneAll.rows.filter((r) => r.id?.startsWith("h:")).map((r) => r.id).sort()).toEqual(deliveredLiveChunkIds);
       for (const row of phoneAll.rows) {
         expect(row.doc?._conflicts ?? []).toEqual([]);
       }
@@ -467,11 +468,142 @@ describe("real PouchDB replication compatibility", () => {
       for (const id of resurrected) {
         const doc = await backup.get(id);
         expect(doc.data).toBe(chunkMap.get(id));
+        expect((await phone.get(id)).data).toBe(chunkMap.get(id));
       }
     } finally {
       await Promise.allSettled([pc.destroy(), phone.destroy(), backup.destroy(), server.close()]);
     }
   });
+
+  it("replaces the tombstone an on-demand client holds when another client creates the chunk again", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-01T00:00:00Z").getTime());
+    const server = createServerFixture();
+    await server.create();
+    const author = localPouch("author");
+    const reader = localPouch("reader");
+    const onDemand = { batch_size: 25, selector: { type: { $ne: "leaf" } } };
+    const shared = "shared block\n" + "共有".repeat(300);
+
+    try {
+      const [chunkId] = await putChunkedNote(author, "notes/a.md", [shared], Date.now());
+      await putChunkedNote(author, "notes/other.md", ["never deleted\n"], Date.now());
+      await author.replicate.to(server.remote, { batch_size: 25 });
+      await reader.replicate.from(server.remote, onDemand);
+
+      // The only note using the chunk drops it, and GC collects the chunk after its grace period.
+      vi.setSystemTime(Date.now() + DAY);
+      await putChunkedNote(author, "notes/a.md", ["rewritten\n"], Date.now());
+      await author.replicate.to(server.remote, { batch_size: 25 });
+      await server.internal("/internal/chunk-gc", { action: "scan" });
+      vi.setSystemTime(Date.now() + 35 * DAY);
+      const collected = await (await server.internal("/internal/chunk-gc", { action: "collect" })).json() as {
+        collected: { count: number };
+      };
+      expect(collected.collected.count).toBe(1);
+
+      // Both clients pull the tombstone.
+      await author.replicate.from(server.remote, onDemand);
+      await reader.replicate.from(server.remote, onDemand);
+      expect((await reader.allDocs({ keys: [chunkId!] })).rows[0]).toMatchObject({ value: { deleted: true } });
+
+      // The author writes the same content again: its chunk is a new revision over the tombstone.
+      vi.setSystemTime(Date.now() + DAY);
+      await putChunkedNote(author, "notes/b.md", [shared], Date.now());
+      await author.replicate.to(server.remote, { batch_size: 25 });
+      expect((await server.remote.get(chunkId!))._rev).toMatch(/^3-/);
+
+      await reader.replicate.from(server.remote, onDemand);
+      expect((await reader.get("notes/b.md")).children).toEqual([chunkId]);
+      const local = (await reader.allDocs({ keys: [chunkId!], include_docs: true })).rows[0]!;
+      expect(local.value?.deleted).toBeUndefined();
+      expect(local.doc?.data).toBe(shared);
+      // Ordinary chunks still stay on the server.
+      expect((await reader.allDocs()).rows.map((row) => row.id).filter((id) => id?.startsWith("h:"))).toEqual([chunkId]);
+    } finally {
+      await Promise.allSettled([author.destroy(), reader.destroy(), server.close()]);
+    }
+  });
+
+  it.each(["push-first", "pull-first"] as const)(
+    "restores a collected chunk when a client that has not pulled its tombstone reuses it (%s)",
+    async (order) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-11-01T00:00:00Z").getTime());
+      const server = createServerFixture();
+      await server.create();
+      const writer = localPouch("writer");
+      const holder = localPouch("holder");
+      const fresh = localPouch("fresh");
+      const onDemand = { batch_size: 25, selector: { type: { $ne: "leaf" } } };
+      const shared = "reused block\n" + "再利用".repeat(300);
+
+      try {
+        const [chunkId] = await putChunkedNote(writer, "notes/a.md", [shared, "a-tail-1\n"], Date.now());
+        await writer.replicate.to(server.remote, { batch_size: 25 });
+        await holder.replicate.from(server.remote, onDemand);
+
+        // The note drops the chunk; the writer keeps its local copy, as LiveSync does.
+        vi.setSystemTime(Date.now() + DAY);
+        await putChunkedNote(writer, "notes/a.md", ["a-tail-2\n"], Date.now());
+        await writer.replicate.to(server.remote, { batch_size: 25 });
+        await writer.replicate.from(server.remote, onDemand);
+        await server.internal("/internal/chunk-gc", { action: "scan" });
+
+        // The grace period passes with the writer syncing as usual. Then the server collects the
+        // chunk, and before its next sync the writer puts the same content into another note.
+        vi.setSystemTime(Date.now() + 35 * DAY);
+        await writer.replicate.from(server.remote, onDemand);
+        const collected = await (await server.internal("/internal/chunk-gc", { action: "collect" })).json() as {
+          collected: { count: number };
+        };
+        expect(collected.collected.count).toBeGreaterThan(0);
+        await server.remote.compact();
+        await server.tick();
+        await holder.replicate.from(server.remote, onDemand);
+        expect((await holder.allDocs({ keys: [chunkId!] })).rows[0]).toMatchObject({ value: { deleted: true } });
+
+        vi.setSystemTime(Date.now() + 4 * 60 * 60 * 1000);
+        await putChunkedNote(writer, "notes/b.md", [shared, "b-tail\n"], Date.now());
+        expect((await writer.get(chunkId!))._rev).toMatch(/^1-/);
+        if (order === "push-first") await writer.replicate.to(server.remote, { batch_size: 25 });
+        await writer.replicate.from(server.remote, onDemand);
+        if (order === "pull-first") await writer.replicate.to(server.remote, { batch_size: 25 });
+        await writer.replicate.from(server.remote, onDemand);
+
+        // The file arrived without its chunk, and the server brought the chunk back.
+        const remote = await server.remote.get(chunkId!, { conflicts: true });
+        expect(remote).toMatchObject({ _rev: expect.stringMatching(/^3-/), data: shared });
+        expect(remote._conflicts).toBeUndefined();
+        const read = await server.internal("/internal/op", { op: "readNote", path: "notes/b.md" });
+        expect(await read.json()).toEqual({ content: shared + "b-tail\n" });
+
+        // Every kind of client ends up able to read it, without conflicts.
+        await holder.replicate.from(server.remote, onDemand);
+        await fresh.replicate.from(server.remote, onDemand);
+        for (const client of [writer, holder]) {
+          const local = await client.get(chunkId!, { conflicts: true, revs: true });
+          expect(local).toMatchObject({ _rev: remote._rev, data: shared });
+          expect(local._conflicts).toBeUndefined();
+          // PouchDB walks the restored revision's history whole, so the chunk keeps its
+          // revision when a client replicates it onwards.
+          expect(local._revisions).toMatchObject({ start: 3, ids: { length: 3 } });
+          const copy = localPouch(`copy-${client === writer ? "writer" : "holder"}`);
+          try {
+            await client.replicate.to(copy);
+            expect((await copy.get(chunkId!))._rev).toBe(remote._rev);
+          } finally {
+            await copy.destroy();
+          }
+        }
+        const children = (await fresh.get("notes/b.md")).children as string[];
+        const rows = (await server.remote.allDocs({ keys: children, include_docs: true })).rows;
+        expect(rows.map((row) => row.doc?.data).join("")).toBe(shared + "b-tail\n");
+      } finally {
+        await Promise.allSettled([writer.destroy(), holder.destroy(), fresh.destroy(), server.close()]);
+      }
+    },
+  );
 
   it("matches reference PouchDB replication state across randomized multi-client edits, conflicts, resolutions, and filtered pull", async () => {
     async function runWorkload(serverKind: "reference-pouchdb" | "livesync-workers") {

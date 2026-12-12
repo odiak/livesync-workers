@@ -134,10 +134,28 @@ it("scans and collects orphaned chunks on real Durable Object SQLite", async () 
   expect((await stub.fetch("https://db/gone.md")).status).toBe(404);
   expect((await stub.fetch("https://db/h:held")).status).toBe(404);
   await runDurableObjectAlarm(stub);
-  // Collected bodies stay for the retention period (default 30 days) so point-in-time recovery stays whole.
+  // Collected bodies are kept for restoring (default 30 days), still referenced.
   await runInDurableObject(stub, async (_,state) => {
     expect(state.storage.sql.exec("SELECT COUNT(*) AS n FROM chunk_objects").one().n).toBe(3);
+    expect(state.storage.sql.exec("SELECT COUNT(*) AS n FROM chunk_objects WHERE unreferenced_at IS NOT NULL").one().n).toBe(0);
+    expect(state.storage.sql.exec("SELECT COUNT(*) AS n FROM collected_chunks").one().n).toBe(2);
+  });
+  // A file from a client that never saw the tombstone brings its chunk back.
+  expect((await post(stub, [{_id:"back.md",_rev:"1-n",path:"back.md",type:"plain",children:["h:orphan"]}])).status).toBe(200);
+  expect(await (await stub.fetch("https://db/h:orphan")).json()).toMatchObject({_rev:expect.stringMatching(/^3-/),type:"leaf",data});
+  expect(await (await internal()).json()).toMatchObject({restorable:{count:1},missing:{files:0}});
+  // Once the restore period is over the remaining body is let go, and stays in R2 for the retention period
+  // (default 30 days) so point-in-time recovery stays whole. So does the body the restored chunk replaced.
+  expect((await internal({action:"collect", restoreMs:0})).status).toBe(200);
+  await runDurableObjectAlarm(stub);
+  await runInDurableObject(stub, async (_,state) => {
+    expect(state.storage.sql.exec("SELECT COUNT(*) AS n FROM collected_chunks").one().n).toBe(0);
+    expect(state.storage.sql.exec("SELECT COUNT(*) AS n FROM chunk_objects").one().n).toBe(4);
     expect(state.storage.sql.exec("SELECT COUNT(*) AS n FROM chunk_objects WHERE unreferenced_at IS NOT NULL").one().n).toBe(2);
   });
+  // Too late for the other one: the file is accepted and reported as pointing at a missing chunk.
+  expect((await post(stub, [{_id:"late.md",_rev:"1-n",path:"late.md",type:"plain",children:["h:held"]}])).status).toBe(200);
+  expect((await stub.fetch("https://db/h:held")).status).toBe(404);
+  expect(await (await internal()).json()).toMatchObject({missing:{files:1,chunks:1,examples:["late.md"]}});
 });
 

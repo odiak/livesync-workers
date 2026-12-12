@@ -443,6 +443,107 @@ try {
     }
     result.longIdleCatchup = { ...stats, liveFiles: expected.size, reUploadedBlobChunks: initialBlobChunks.length };
   });
+  await step('readChunksOnline clients that pulled chunk GC tombstones read a file whose chunks another client created again', async () => {
+    // Nobody is offline here: every client pulls the tombstones before the content comes back.
+    const author = await client('recreate-author', 'catchup');
+    const cached = await client('recreate-reader-cached', 'catchup'); // read the file once, so it holds the chunks
+    const never = await client('recreate-reader-never', 'catchup'); // never fetched the chunks
+    const bytes = Buffer.from(
+      '# recreated\n' + Array.from({ length: 40 }, (_, i) => `段落 ${i}: ` + '作り直し'.repeat(40) + '\n').join(''),
+    );
+    const chunkRows = async (keys) =>
+      (await (await backend.request('catchup', '/_all_docs', { method: 'POST', body: JSON.stringify({ keys }) })).json())
+        .rows;
+
+    await fixture(author, 'recreate/first.md', bytes);
+    await sync(author, cached, never);
+    await expectFile(cached, 'recreate/first.md', bytes);
+    const chunkIds = (await (await backend.request('catchup', '/recreate%2Ffirst.md')).json()).children;
+    assert.ok(Array.isArray(chunkIds) && chunkIds.length > 1, 'Expected a multi-chunk note');
+
+    await author.run('rm', 'recreate/first.md');
+    await sync(author, cached, never);
+    await backend.chunkGc('catchup', { action: 'scan' });
+    await backend.chunkGc('catchup', { action: 'collect', graceMs: 0, deletedFilesGraceMs: 0 });
+    await backend.compact('catchup');
+    for (const row of await chunkRows(chunkIds)) {
+      assert.equal(row.value?.deleted, true, `Expected GC tombstone on server for chunk ${row.key}`);
+    }
+    await sync(author, cached, never);
+
+    // The author holds the tombstones, so writing the same content uploads the chunks as new revisions.
+    await fixture(author, 'recreate/second.md', bytes);
+    await sync(author);
+    for (const row of await chunkRows(chunkIds)) {
+      assert.notEqual(row.value?.deleted, true, `Expected recreated chunk ${row.key} on server`);
+      assert.match(row.value?.rev ?? '', /^3-/, `Expected chunk ${row.key} to be recreated over its tombstone`);
+    }
+
+    // LiveSync does not fetch a chunk whose local copy is a tombstone, so the live revisions must arrive by sync.
+    await sync(cached, never);
+    await expectFile(cached, 'recreate/second.md', bytes);
+    await expectFile(never, 'recreate/second.md', bytes);
+    result.recreatedAfterTombstone = { chunks: chunkIds.length };
+  });
+  await step('a client that has not pulled chunk GC tombstones re-adds the content and the server restores the chunks', async () => {
+    const writer = await client('restore-writer', 'catchup');
+    const holder = await client('restore-holder', 'catchup'); // pulls the tombstones before the content comes back
+    const bytes = Buffer.from(
+      '# restored\n' + Array.from({ length: 40 }, (_, i) => `段落 ${i}: ` + '復元テキスト'.repeat(30) + '\n').join(''),
+    );
+    const chunkRows = async (keys) =>
+      (
+        await (
+          await backend.request('catchup', '/_all_docs?conflicts=true&include_docs=true', {
+            method: 'POST',
+            body: JSON.stringify({ keys }),
+          })
+        ).json()
+      ).rows;
+
+    await fixture(writer, 'restore/first.md', bytes);
+    await sync(writer, holder);
+    const chunkIds = (await (await backend.request('catchup', '/restore%2Ffirst.md')).json()).children;
+    assert.ok(Array.isArray(chunkIds) && chunkIds.length > 1, 'Expected a multi-chunk note');
+    await writer.run('rm', 'restore/first.md');
+    await sync(writer, holder);
+
+    // The server collects while the writer is away; the writer keeps its local chunks.
+    await backend.chunkGc('catchup', { action: 'scan' });
+    await backend.chunkGc('catchup', { action: 'collect', graceMs: 0, deletedFilesGraceMs: 0 });
+    await backend.compact('catchup');
+    for (const row of await chunkRows(chunkIds)) {
+      assert.equal(row.value?.deleted, true, `Expected GC tombstone on server for chunk ${row.key}`);
+    }
+    await sync(holder);
+
+    // Before its next sync the writer adds the same content: the official core reuses the local
+    // chunks and uploads only the file. The server must bring the chunks back.
+    await fixture(writer, 'restore/second.md', bytes);
+    await sync(writer);
+    for (const row of await chunkRows(chunkIds)) {
+      assert.notEqual(row.value?.deleted, true, `Expected restored chunk ${row.key} on server`);
+      assert.deepEqual(row.doc?._conflicts ?? [], [], `No conflict on restored chunk ${row.key}`);
+    }
+    await expectFile(writer, 'restore/second.md', bytes);
+    await sync(holder);
+    await expectFile(holder, 'restore/second.md', bytes);
+    const fresh = await client('restore-fresh', 'catchup');
+    await sync(fresh);
+    await expectFile(fresh, 'restore/second.md', bytes);
+
+    // Later syncs and edits by the writer leave the chunks without conflicts.
+    await fixture(writer, 'restore/third.md', bytes);
+    await sync(writer, holder);
+    for (const row of await chunkRows(chunkIds)) {
+      assert.notEqual(row.value?.deleted, true, `Expected chunk ${row.key} to stay live`);
+      assert.deepEqual(row.doc?._conflicts ?? [], [], `No conflict on chunk ${row.key} after a later write`);
+    }
+    await expectFile(holder, 'restore/third.md', bytes);
+    const gc = (await backend.chunkGc('catchup', { action: 'scan' })).status;
+    assert.equal(gc.missing.files, 0, 'No live file may point at a missing chunk');
+    result.restoredAfterCollection = { chunks: chunkIds.length };
+  });
   result.status = 'passed';
 } catch (error) {
   result.status = 'failed';

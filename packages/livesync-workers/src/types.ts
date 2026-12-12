@@ -173,10 +173,13 @@ export interface VaultBindings {
    * Run chunk garbage collection from the object's alarm: every `every` ms
    * (default 7 days) scan, then collect chunks orphaned for `graceMs` (default
    * 7 days) and files LiveSync deleted more than `deletedFilesGraceMs` ago
-   * (default 30 days; they stop being restorable). Unset, nothing runs on its
-   * own; `/internal/chunk-gc` still works for hosts that schedule it themselves.
+   * (default 30 days; they stop being restorable). A collected chunk's body is
+   * kept for `restoreMs` more (default 30 days; 0 keeps nothing), so a file
+   * pushed by a client that had not seen the deletion brings the chunk back.
+   * Unset, nothing runs on its own; `/internal/chunk-gc` still works for hosts
+   * that schedule it themselves.
    */
-  chunkGc?: { every?: number; graceMs?: number; deletedFilesGraceMs?: number };
+  chunkGc?: { every?: number; graceMs?: number; deletedFilesGraceMs?: number; restoreMs?: number };
   /**
    * Durable Object name for a vault. Default {@link vaultObjectName}
    * (`${tenantId}:${databaseName}`). A host that changes it must also override

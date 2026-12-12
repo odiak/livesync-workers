@@ -239,3 +239,14 @@ export function matchesMetadata(
   }
   return unknown ? undefined : true;
 }
+
+/** LiveSync's on-demand pull (`readChunksOnline`): exactly `{ type: { $ne: "leaf" } }`. */
+export function isOnDemandPullSelector(selector: Selector | null): boolean {
+  if (!selector) return false;
+  const fields = Object.keys(selector);
+  if (fields.length !== 1 || fields[0] !== "type") return false;
+  const condition = selector.type;
+  if (condition == null || typeof condition !== "object" || Array.isArray(condition)) return false;
+  const operators = Object.entries(condition as Record<string, unknown>);
+  return operators.length === 1 && operators[0]![0] === "$ne" && operators[0]![1] === "leaf";
+}
