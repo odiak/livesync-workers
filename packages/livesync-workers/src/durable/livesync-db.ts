@@ -576,9 +576,10 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     protected readonly ctx: DurableObjectState,
     protected readonly env: TEnv,
   ) {
+    // Before init(): the schema 5 migration asks it which files point at a chunk.
+    this.chunkGc = new ChunkGarbageCollector(this.ctx.storage);
     this.init();
     this.chunkBodies = new ChunkBodyStore(this.ctx.storage, () => this.bindings(), () => this.vaultRef());
-    this.chunkGc = new ChunkGarbageCollector(this.ctx.storage);
   }
 
   protected abstract host(): VaultHost;
@@ -776,18 +777,21 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
       // clients before, so a client holding the tombstone could not read them
       // (see `recreatedChunk` in changeBatch). Announce them once more: clients
       // that already passed their change pull the live revision on the next sync.
-      const recreated = this.rows<{ id: string; rev: string }>(
-        `SELECT d.id, d.winning_rev AS rev FROM docs d
+      // The files pointing at them follow, so a client that has not pulled such
+      // a file yet still receives its chunks first.
+      const recreated = this.rows<{ id: string }>(
+        `SELECT d.id FROM docs d
          WHERE d.deleted = 0 AND d.id LIKE 'h:%' AND d.winning_rev IS NOT NULL
            AND EXISTS (SELECT 1 FROM revs gone WHERE gone.id = d.id AND gone.deleted = 1)
          ORDER BY d.updated_seq`,
-      );
+      ).map((chunk) => chunk.id);
+      const again = [...recreated, ...this.chunkGc.filesPointingAt(recreated)];
       this.ctx.storage.transactionSync(() => {
         let seq = this.currentSeq();
-        for (const chunk of recreated) {
+        for (const id of again) {
           seq += 1;
-          sql.exec(`INSERT INTO changes (seq, id, rev, deleted) VALUES (?, ?, ?, 0)`, seq, chunk.id, chunk.rev);
-          sql.exec(`UPDATE docs SET updated_seq = ? WHERE id = ?`, seq, chunk.id);
+          sql.exec(`INSERT INTO changes (seq, id, rev, deleted) SELECT ?, id, winning_rev, 0 FROM docs WHERE id = ?`, seq, id);
+          sql.exec(`UPDATE docs SET updated_seq = ? WHERE id = ?`, seq, id);
         }
         sql.exec(`INSERT INTO _sql_schema_migrations (id) VALUES (5)`);
       });
@@ -2633,18 +2637,19 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
   private async restoreChunksFor(id: string, doc: DocBody): Promise<void> {
     // A file LiveSync deleted logically (`deleted`) reads as nothing: its chunks are not needed.
     if (doc._deleted === true || doc.deleted === true || id.startsWith("h:") || !Array.isArray(doc.children)) return;
-    const { lost } = await this.restoreChunks(id, chunkPointers(doc).external);
+    const { restored, lost } = await this.restoreChunks(chunkPointers(doc).external);
+    if (restored > 0) console.log("LiveSync restored collected chunks", { id, chunks: restored });
     if (lost > 0) console.warn("LiveSync document points at deleted chunks", { id, chunks: lost });
   }
 
-  private async restoreChunks(fileId: string, chunkIds: string[]): Promise<{ restored: number; lost: number }> {
+  /** Brings back those of the chunks (distinct ids) that are deleted and still have a kept body. */
+  private async restoreChunks(chunkIds: string[]): Promise<{ restored: number; lost: number }> {
     let restored = 0;
     let lost = 0;
     for (const chunk of this.chunkGc.deletedAmong(chunkIds)) {
       if (chunk.rev && (await this.restoreChunk(chunk.id, chunk.rev))) restored += 1;
       else lost += 1;
     }
-    if (restored > 0) console.log("LiveSync restored collected chunks", { id: fileId, chunks: restored });
     return { restored, lost };
   }
 
@@ -2657,14 +2662,25 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     const kept = this.rawRevRow(id, rev);
     const tombstone = this.rawWinningRow(id);
     if (!kept || kept.deleted || !kept.body_available || !tombstone?.deleted) return false;
-    let body: DocBody;
-    try {
-      body = JSON.parse((await this.chunkBodies.read(id, rev)) ?? this.revisionBody(kept)) as DocBody;
-    } catch (error) {
-      if (!(error instanceof ChunkBodyMissingError) && !(error instanceof SyntaxError)) throw error;
-      // E.g. a database restored to a point in time whose R2 object is gone.
+    const giveUp = (error: Error): false => {
       console.warn("LiveSync could not read a collected chunk", { id, message: error.message });
       return false;
+    };
+    let stored: string | null;
+    try {
+      stored = await this.chunkBodies.read(id, rev);
+    } catch (error) {
+      // Only an object that is not there is given up on (e.g. a database
+      // restored to a point in time); any other failed read throws.
+      if (!(error instanceof ChunkBodyMissingError)) throw error;
+      return giveUp(error);
+    }
+    let body: DocBody;
+    try {
+      body = JSON.parse(stored ?? this.revisionBody(kept)) as DocBody;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      return giveUp(error);
     }
     const result = await this.insertRevision({ ...withoutMeta(body), _id: id, _rev: tombstone.rev }, { newEdits: true });
     return result.ok;
@@ -3009,9 +3025,11 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     let scan = this.chunkGc.scan(now);
     // Normally a chunk comes back when the file pointing at it arrives. This
     // catches the files for which that did not complete.
-    let restored = 0;
-    for (const file of scan.missing) restored += (await this.restoreChunks(file.id, file.chunks)).restored;
-    if (restored > 0) scan = this.chunkGc.scan(now);
+    const { restored } = await this.restoreChunks([...new Set(scan.missing.flatMap((file) => file.chunks))]);
+    if (restored > 0) {
+      console.log("LiveSync restored collected chunks", { files: scan.missing.length, chunks: restored });
+      scan = this.chunkGc.scan(now);
+    }
     // Deleted files first: once they are tombstones, the chunks only they held
     // are plain orphans and go in the same pass (their wait was the file's).
     const dueDeleted = this.chunkGc.dueDeletedFiles(scan, options.deletedFilesGraceMs, now);
@@ -3036,7 +3054,9 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
       const tombstone: DocBody = { _id: chunk.id, _rev: chunk.rev, _deleted: true };
       // A client that has not pulled this tombstone yet may still push a file
       // that points at the chunk: keep the body so the chunk can come back.
-      if (options.restoreMs > 0) this.chunkGc.keep(chunk.id, chunk.rev, now);
+      // Stamped now rather than at the start of the run: the R2 retention of
+      // the body counts from here, and the chunk was live until this moment.
+      if (options.restoreMs > 0) this.chunkGc.keep(chunk.id, chunk.rev, Date.now());
       const result = await this.insertRevision(tombstone, { newEdits: true });
       if (result.ok) chunks.push(chunk);
     }
@@ -3121,7 +3141,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
          WHERE EXISTS (
            SELECT 1 FROM revs child
            WHERE child.id = rev_metadata.id AND child.parent_rev = rev_metadata.rev
-         )`,
+         ) AND NOT ${keptForRestore("rev_metadata")}`,
       );
       sql.exec(
         `UPDATE revs SET body = '{}', body_chunked = 0, body_available = 0

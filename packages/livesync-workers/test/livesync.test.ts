@@ -439,15 +439,19 @@ describe("LiveSync revision body chunking", () => {
     database.exec("DELETE FROM _sql_schema_migrations WHERE id = 5");
 
     const upgraded = new TestVaultDO({ storage } as unknown as DurableObjectState, testEnv());
+    // The file pointing at the chunk follows it, unchanged, so that a client which had
+    // pulled the tombstone but not yet the file still receives the chunk first.
     const announced = await onDemand(upgraded, synced);
     expect(announced.results.map((row) => [row.id, row.changes[0]!.rev, row.deleted ?? false]))
-      .toEqual([["h:again", "3-c", false]]);
-    expect(database.prepare("SELECT COUNT(*) AS count FROM changes WHERE seq > ?").get(synced)).toEqual({ count: 1 });
+      .toEqual([["h:again", "3-c", false], ["note.md", "1-n", false]]);
+    expect(database.prepare("SELECT COUNT(*) AS count FROM changes WHERE seq > ?").get(synced)).toEqual({ count: 2 });
+    const tombstoneSeq = (database.prepare("SELECT seq FROM revs WHERE id = 'h:again' AND rev = '2-b'").get() as { seq: number }).seq;
+    expect((await onDemand(upgraded, tombstoneSeq)).results.map((row) => row.id)).toEqual(["h:gone", "h:again", "note.md"]);
 
     // The migration is recorded: another restart announces nothing.
     const again = new TestVaultDO({ storage } as unknown as DurableObjectState, testEnv());
     expect((await onDemand(again, announced.last_seq)).results).toEqual([]);
-    expect(database.prepare("SELECT COUNT(*) AS count FROM changes WHERE seq > ?").get(synced)).toEqual({ count: 1 });
+    expect(database.prepare("SELECT COUNT(*) AS count FROM changes WHERE seq > ?").get(synced)).toEqual({ count: 2 });
   });
 
   it("reconnects revision trees and recomputes winners when migrating to schema 3", async () => {

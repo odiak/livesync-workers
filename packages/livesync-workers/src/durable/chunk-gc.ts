@@ -211,6 +211,16 @@ export class ChunkGarbageCollector {
     return { live, deleted, deletedFiles, files };
   }
 
+  /** Live files whose winning revision needs any of these chunks as documents, oldest change first. */
+  filesPointingAt(chunkIds: string[]): string[] {
+    if (chunkIds.length === 0) return [];
+    const wanted = new Set(chunkIds);
+    const files = this.references().files.filter((file) => file.external.some((id) => wanted.has(id))).map((file) => file.id);
+    return this.rows<{ id: string }>(
+      `SELECT id FROM docs WHERE id IN (SELECT value FROM json_each(?)) ORDER BY updated_seq`, JSON.stringify(files),
+    ).map((row) => row.id);
+  }
+
   /** Live `leaf` chunk documents, with what they cost in SQLite and R2. */
   private liveChunks(): OrphanChunk[] {
     return this.rows<{ id: string; rev: string; sqlite_bytes: number; r2_bytes: number }>(
@@ -273,7 +283,8 @@ export class ChunkGarbageCollector {
       `SELECT d.id, k.rev
        FROM docs d
        LEFT JOIN collected_chunks k ON k.id = d.id
-       WHERE d.deleted = 1 AND d.winning_rev IS NOT NULL AND d.id IN (SELECT value FROM json_each(?))`,
+       WHERE d.deleted = 1 AND d.winning_rev IS NOT NULL AND d.id IN (SELECT value FROM json_each(?))
+       ORDER BY d.id`,
       JSON.stringify(ids),
     );
   }

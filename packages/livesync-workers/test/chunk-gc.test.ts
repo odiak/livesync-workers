@@ -136,9 +136,12 @@ describe("chunk garbage collection", () => {
     const collected = await t.gc({ action: "collect" });
     expect(collected.collected?.count).toBe(5);
     expect((await t.request("/h:small")).status).toBe(404);
-    // Deleted for clients, but compaction and maintenance leave the bodies alone.
+    // Deleted for clients, but compaction and maintenance leave the bodies alone,
+    // still recognisable as chunks (a later migration to R2 goes by that).
     await t.tick();
     expect(t.objects.size).toBe(2);
+    const keptMetadata = () => t.database.prepare("SELECT type FROM rev_metadata WHERE id = 'h:unused' AND rev = '1-a'").all();
+    expect(keptMetadata()).toEqual([{ type: "leaf" }]);
     expect(collected.status).toMatchObject({
       restoreMs: 30 * DAY,
       restorable: { count: 5, r2Bytes: bytesOf(leaf("h:big", large)) + bytesOf(leaf("h:unused", other)), oldestCollectedAt: collectedAt },
@@ -190,6 +193,7 @@ describe("chunk garbage collection", () => {
     vi.setSystemTime(collectedAt + 30 * DAY);
     await t.gc({ action: "collect" });
     expect((await t.status()).restorable).toEqual({ count: 0, sqliteBytes: 0, r2Bytes: 0, oldestCollectedAt: null });
+    expect(keptMetadata()).toEqual([]);
     await t.tick();
     expect(t.objects.size).toBe(2);
     expect([...t.objects.values()].some((body) => body.includes(other))).toBe(false);
@@ -291,9 +295,9 @@ describe("chunk garbage collection", () => {
     vi.setSystemTime(start + 8 * DAY);
     expect((await t.gc({ action: "collect" })).collected?.count).toBe(2);
 
-    // R2 fails once: the file is not stored, so the client sends it again.
+    // R2 fails once, whatever the error looks like: the file is not stored, so the client sends it again.
     const bucket = t.bindings.chunkBucket as unknown as { get: ReturnType<typeof vi.fn> };
-    bucket.get.mockRejectedValueOnce(new Error("R2 hiccup"));
+    bucket.get.mockRejectedValueOnce(new SyntaxError("R2 hiccup"));
     const failed = await t.put([note("big.md", ["h:big"])]);
     expect(failed.status).toBe(500);
     expect((await t.request("/big.md")).status).toBe(404);
@@ -307,6 +311,12 @@ describe("chunk garbage collection", () => {
     expect(warn).toHaveBeenCalledWith("LiveSync could not read a collected chunk", { id: "h:lost", message: "Stored chunk body is missing from R2" });
     expect(warn).toHaveBeenCalledWith("LiveSync document points at deleted chunks", { id: "lost.md", chunks: 1 });
     expect((await t.status()).missing).toEqual({ files: 1, chunks: 1, examples: ["lost.md"] });
+    // A collection tries each missing chunk once, however many files point at it.
+    await t.put([note("lost-too.md", ["h:lost"])]);
+    bucket.get.mockClear();
+    vi.setSystemTime(start + 9 * DAY);
+    expect((await t.gc({ action: "collect" })).status.missing).toMatchObject({ files: 2, chunks: 1 });
+    expect(bucket.get).toHaveBeenCalledTimes(1);
     warn.mockRestore();
   });
 
