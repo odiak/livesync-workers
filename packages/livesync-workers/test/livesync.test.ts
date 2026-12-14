@@ -382,7 +382,7 @@ describe("LiveSync revision body chunking", () => {
 
     expect(columns.some((column) => column.name === "body_chunked")).toBe(true);
     expect(columns.some((column) => column.name === "body_available")).toBe(true);
-    expect(migrations).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }]);
+    expect(migrations).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }]);
   });
 
   it("resumes a migration when the column exists before its migration record", () => {
@@ -396,7 +396,7 @@ describe("LiveSync revision body chunking", () => {
     ).all();
 
     expect(columns.filter((column) => column.name === "body_available")).toHaveLength(1);
-    expect(migrations).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }]);
+    expect(migrations).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }]);
   });
 
   it("backfills logical deletion metadata for inline and chunked revisions", async () => {
@@ -410,13 +410,48 @@ describe("LiveSync revision body chunking", () => {
       .toEqual({ body_chunked: 1 });
     // Model a pre-schema-4 object, then recreate it as eviction/upgrade would.
     database.exec("ALTER TABLE rev_metadata DROP COLUMN soft_deleted");
-    database.exec("DELETE FROM _sql_schema_migrations WHERE id = 4");
+    database.exec("DELETE FROM _sql_schema_migrations WHERE id >= 4");
     new TestVaultDO({ storage } as unknown as DurableObjectState, testEnv());
     expect(database.prepare("SELECT id, soft_deleted FROM rev_metadata ORDER BY id").all())
       .toEqual([{ id: "inline", soft_deleted: 1 }, { id: "large", soft_deleted: 1 }, { id: "live", soft_deleted: 0 }]);
     new TestVaultDO({ storage } as unknown as DurableObjectState, testEnv());
     expect(database.prepare("SELECT COUNT(*) AS count FROM _sql_schema_migrations WHERE id = 4").get())
       .toEqual({ count: 1 });
+  });
+
+  it("announces chunks recreated before schema 5 once more to on-demand clients", async () => {
+    const { durableObject, database, storage } = await liveSyncDbCreated();
+    await replicatedDocs(durableObject, [
+      { _id: "h:kept", _rev: "1-k", _revisions: { start: 1, ids: ["k"] }, type: "leaf", data: "kept" },
+      { _id: "h:again", _rev: "1-a", _revisions: { start: 1, ids: ["a"] }, type: "leaf", data: "again" },
+      { _id: "h:again", _rev: "2-b", _revisions: { start: 2, ids: ["b", "a"] }, _deleted: true },
+      { _id: "h:again", _rev: "3-c", _revisions: { start: 3, ids: ["c", "b", "a"] }, type: "leaf", data: "again" },
+      { _id: "h:gone", _rev: "1-g", _revisions: { start: 1, ids: ["g"] }, type: "leaf", data: "gone" },
+      { _id: "h:gone", _rev: "2-h", _revisions: { start: 2, ids: ["h", "g"] }, _deleted: true },
+      { _id: "note.md", _rev: "1-n", _revisions: { start: 1, ids: ["n"] }, path: "note.md", type: "plain", children: ["h:again"] },
+    ]);
+    type Changes = { results: Array<{ id: string; changes: Array<{ rev: string }>; deleted?: boolean }>; last_seq: number };
+    const onDemand = async (vault: TestVaultDO, since: number) => await (await vault.fetch(
+      postRequest("https://db/_changes", { since, selector: { type: { $ne: "leaf" } } }),
+    )).json() as Changes;
+    // A client that synced before this release is already past the chunk's change.
+    const synced = (await onDemand(durableObject, 0)).last_seq;
+    database.exec("DELETE FROM _sql_schema_migrations WHERE id = 5");
+
+    const upgraded = new TestVaultDO({ storage } as unknown as DurableObjectState, testEnv());
+    // The file pointing at the chunk follows it, unchanged, so that a client which had
+    // pulled the tombstone but not yet the file still receives the chunk first.
+    const announced = await onDemand(upgraded, synced);
+    expect(announced.results.map((row) => [row.id, row.changes[0]!.rev, row.deleted ?? false]))
+      .toEqual([["h:again", "3-c", false], ["note.md", "1-n", false]]);
+    expect(database.prepare("SELECT COUNT(*) AS count FROM changes WHERE seq > ?").get(synced)).toEqual({ count: 2 });
+    const tombstoneSeq = (database.prepare("SELECT seq FROM revs WHERE id = 'h:again' AND rev = '2-b'").get() as { seq: number }).seq;
+    expect((await onDemand(upgraded, tombstoneSeq)).results.map((row) => row.id)).toEqual(["h:gone", "h:again", "note.md"]);
+
+    // The migration is recorded: another restart announces nothing.
+    const again = new TestVaultDO({ storage } as unknown as DurableObjectState, testEnv());
+    expect((await onDemand(again, announced.last_seq)).results).toEqual([]);
+    expect(database.prepare("SELECT COUNT(*) AS count FROM changes WHERE seq > ?").get(synced)).toEqual({ count: 2 });
   });
 
   it("reconnects revision trees and recomputes winners when migrating to schema 3", async () => {
@@ -439,7 +474,7 @@ describe("LiveSync revision body chunking", () => {
 
     const reopened = new TestVaultDO({ storage } as unknown as DurableObjectState, testEnv());
     expect(database.prepare(`SELECT id FROM _sql_schema_migrations ORDER BY id`).all())
-      .toEqual([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }]);
+      .toEqual([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }]);
     expect(database.prepare(`SELECT rev, parent_rev, body_available FROM revs WHERE id = 'n' ORDER BY gen`).all())
       .toEqual([
         { rev: "1-a", parent_rev: null, body_available: 1 },

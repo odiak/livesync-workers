@@ -1,0 +1,21 @@
+{
+  "default": "1.0.54",
+  "versions": {
+    "1.0.50": {
+      "commit": "53281c5fe5f0b1d4da789e622cc2aac2b1994420",
+      "sharedCore": "0.5.0"
+    },
+    "1.0.52": {
+      "commit": "5070b67beae3b60e3a79132386a08da3f1ef213a",
+      "sharedCore": "0.7.0"
+    },
+    "1.0.53": {
+      "commit": "43cc575f90106cc301e2a3264356bef7b531311c",
+      "sharedCore": "0.8.1"
+    },
+    "1.0.54": {
+      "commit": "4a7ada47524669bb6b98979bd9a1c671916ecab9",
+      "sharedCore": "0.9.1"
+    }
+  }
+}

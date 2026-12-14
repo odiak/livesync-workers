@@ -1,4 +1,4 @@
-import { matchesSelector, matchesMetadata } from "./selector.js";
+import { matchesSelector, matchesMetadata, isOnDemandPullSelector } from "./selector.js";
 import { mapBatches } from "../storage/concurrency.js";
 import { REQUEST_LIMITS, readBoundedJson, BadRequestError, RequestLimitError, assertBulkLimits, assertDocumentSize, decodePathSegment } from "../livesync/limits.js";
 import { hashText } from "../search/chunk-md.js";
@@ -6,7 +6,10 @@ import {
   ChunkGarbageCollector,
   DEFAULT_CHUNK_GC_GRACE_MS,
   DEFAULT_CHUNK_GC_INTERVAL_MS,
+  DEFAULT_CHUNK_RESTORE_MS,
   DEFAULT_DELETED_FILES_GRACE_MS,
+  chunkPointers,
+  keptForRestore,
   sumChunks,
   type ChunkGcCollected,
   type ChunkGcOptions,
@@ -45,6 +48,7 @@ import {
 import {
   isHiddenPath,
   isReservedPath,
+  isExternalFilePath,
   parseVaultObjectName,
   READ_NOTES_BATCH_SIZE,
   vaultObjectName,
@@ -57,7 +61,7 @@ import {
 } from "../types.js";
 
 import { decodeLiveSyncBinary } from "../vault/binary.js";
-import { ChunkBodyStore } from "./chunk-body-store.js";
+import { ChunkBodyMissingError, ChunkBodyStore } from "./chunk-body-store.js";
 
 type DocBody = Record<string, unknown>;
 
@@ -244,6 +248,7 @@ function isExcludedByFolders(path: string, excludedFolders: string[]): boolean {
 function isIndexableMarkdownPath(path: string, policy: VaultPolicy): boolean {
   return (
     path.endsWith(".md") &&
+    !isExternalFilePath(path) &&
     !isReservedPath(path, policy.reservedPaths) &&
     !isExcludedByFolders(path, policy.excludedFolders) &&
     // "i:" marks files LiveSync's hidden file sync carries (".obsidian/…").
@@ -465,10 +470,10 @@ function compareCodePoints(a: string, b: string): number {
 export abstract class LiveSyncVaultDO<TEnv = unknown> {
   /** Last successful setAlarm, as a cheap time-based throttle (never a hard gate). */
   private lastIndexScheduleAt = 0;
-  private selectorFallbacks = 0;
-  private selectorScanned = 0;
   private maintenance = Promise.resolve();
-  private exclusive = Promise.resolve();
+  private activeReaders = 0;
+  private writerActive = false;
+  private readonly lockWaiters: Array<{ mode: "shared" | "exclusive"; grant: () => void }> = [];
   private readonly chunkBodies: ChunkBodyStore;
   private readonly chunkGc: ChunkGarbageCollector;
 
@@ -485,26 +490,96 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     }
   }
 
-  /** Serialize vault operations across R2 awaits, including compaction and migration. */
-  private async withExclusive<T>(operation: () => Promise<T>): Promise<T> {
-    const previous = this.exclusive;
-    let release!: () => void;
-    this.exclusive = new Promise<void>((resolve) => { release = resolve; });
-    await previous;
+  private drainLockWaiters(): void {
+    while (!this.writerActive && this.lockWaiters.length > 0) {
+      const next = this.lockWaiters[0]!;
+      if (next.mode === "exclusive") {
+        if (this.activeReaders > 0) return;
+        this.lockWaiters.shift();
+        this.writerActive = true;
+        next.grant();
+        return;
+      }
+      this.lockWaiters.shift();
+      this.activeReaders += 1;
+      next.grant();
+    }
+  }
+
+  /** Allow concurrent read requests while staying serialized against writers and compaction/purge. */
+  private async withShared<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.writerActive || this.lockWaiters.length > 0) {
+      await new Promise<void>((resolve) => {
+        this.lockWaiters.push({ mode: "shared", grant: resolve });
+      });
+    } else {
+      this.activeReaders += 1;
+    }
     try {
       return await operation();
     } finally {
-      release();
+      this.activeReaders -= 1;
+      this.drainLockWaiters();
     }
+  }
+
+  /** Serialize vault mutations across R2 awaits, including compaction, GC and migration. */
+  private async withExclusive<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.writerActive || this.activeReaders > 0 || this.lockWaiters.length > 0) {
+      await new Promise<void>((resolve) => {
+        this.lockWaiters.push({ mode: "exclusive", grant: resolve });
+      });
+    } else {
+      this.writerActive = true;
+    }
+    try {
+      return await operation();
+    } finally {
+      this.writerActive = false;
+      this.drainLockWaiters();
+    }
+  }
+
+  private isExclusiveRequest(
+    method: string,
+    pathname: string,
+    body: Record<string, unknown> | null,
+  ): boolean {
+    if (method === "GET" || method === "HEAD" || method === "OPTIONS") return false;
+    if (pathname.startsWith("/internal/")) {
+      if (pathname === "/internal/op") {
+        const op = typeof body?.op === "string" ? body.op : "";
+        return op === "writeNote" || op === "reindex" || op === "ftsRebuild";
+      }
+      return true;
+    }
+    const first = pathname.split("/").filter(Boolean)[0] ?? "";
+    if (
+      method === "POST" &&
+      (first === "_changes" ||
+        first === "_revs_diff" ||
+        first === "_bulk_get" ||
+        first === "_all_docs" ||
+        first === "_find")
+    ) {
+      return false;
+    }
+    // `_local` replication checkpoints live in their own table with optimistic
+    // rev checks and never touch docs/revs/R2; keeping them on the shared lock
+    // avoids stalling checkpoints behind concurrent R2 chunk reads while still
+    // serializing against database deletion/purge.
+    if (first === "_local") return false;
+    return true;
   }
 
   constructor(
     protected readonly ctx: DurableObjectState,
     protected readonly env: TEnv,
   ) {
+    // Before init(): the schema 5 migration asks it which files point at a chunk.
+    this.chunkGc = new ChunkGarbageCollector(this.ctx.storage);
     this.init();
     this.chunkBodies = new ChunkBodyStore(this.ctx.storage, () => this.bindings(), () => this.vaultRef());
-    this.chunkGc = new ChunkGarbageCollector(this.ctx.storage);
   }
 
   protected abstract host(): VaultHost;
@@ -697,6 +772,31 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
         sql.exec(`INSERT INTO _sql_schema_migrations (id) VALUES (4)`);
       });
     }
+    if (schemaVersion < 5) {
+      // Chunks created again after a deletion were not sent to on-demand
+      // clients before, so a client holding the tombstone could not read them
+      // (see `recreatedChunk` in changeBatch). Announce them once more: clients
+      // that already passed their change pull the live revision on the next sync.
+      // The files pointing at them follow, so a client that has not pulled such
+      // a file yet still receives its chunks first.
+      const recreated = this.rows<{ id: string }>(
+        `SELECT d.id FROM docs d
+         WHERE d.deleted = 0 AND d.id LIKE 'h:%' AND d.winning_rev IS NOT NULL
+           AND EXISTS (SELECT 1 FROM revs gone WHERE gone.id = d.id AND gone.deleted = 1)
+         ORDER BY d.updated_seq`,
+      ).map((chunk) => chunk.id);
+      const again = [...recreated, ...this.chunkGc.filesPointingAt(recreated)];
+      this.ctx.storage.transactionSync(() => {
+        let seq = this.currentSeq();
+        for (const id of again) {
+          seq += 1;
+          sql.exec(`INSERT INTO changes (seq, id, rev, deleted) SELECT ?, id, winning_rev, 0 FROM docs WHERE id = ?`, seq, id);
+          sql.exec(`UPDATE docs SET updated_seq = ? WHERE id = ?`, seq, id);
+        }
+        sql.exec(`INSERT INTO _sql_schema_migrations (id) VALUES (5)`);
+      });
+      if (recreated.length > 0) void this.scheduleIndexing(0);
+    }
     sql.exec(`
       CREATE TABLE IF NOT EXISTS index_state (
         path TEXT PRIMARY KEY,
@@ -738,7 +838,8 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
       const pathname = new URL(request.url).pathname;
       const body = request.method === "POST" && pathname === "/internal/op" ? await readJsonBody(request) : null;
       const destructive = (request.method === "DELETE" && pathname === "/") || pathname === "/internal/purge" || body?.op === "reindex" || body?.op === "ftsRebuild";
-      const run = () => this.withExclusive(() => this.route(request));
+      const exclusive = this.isExclusiveRequest(request.method, pathname, body);
+      const run = () => (exclusive ? this.withExclusive(() => this.route(request)) : this.withShared(() => this.route(request)));
       return await (destructive ? this.withMaintenance(run) : run());
     } catch (error) {
       if (error instanceof BadRequestError) return couchError(400, "bad_request", error.message);
@@ -920,6 +1021,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     this.ctx.storage.sql.exec(`DELETE FROM revs`);
     this.ctx.storage.sql.exec(`DELETE FROM local_docs`);
     this.ctx.storage.sql.exec(`DELETE FROM changes`);
+    this.ctx.storage.sql.exec(`DELETE FROM collected_chunks`);
     this.ctx.storage.sql.exec(`DELETE FROM meta WHERE key != 'vault_identity'`);
     this.ctx.storage.sql.exec(`DELETE FROM index_state`);
     return json({ ok: true });
@@ -967,7 +1069,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
       }
       case "readNote": {
         const path = typeof body.path === "string" ? body.path : "";
-        if (!path || !this.dbExists()) return json({ content: null });
+        if (!path || isExternalFilePath(path) || !this.dbExists()) return json({ content: null });
         // Hidden files synced by LiveSync ("internal files") carry an "i:" prefix.
         const content = await this.fileContent(path) ?? await this.fileContent(`i:${path}`);
         return json({ content });
@@ -985,10 +1087,17 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
         if (this.dbExists() && paths.length > 0) {
           // Single pass over winning revisions; per-path lookups would repeat
           // the JSON-scan fallback that once blew the DO CPU limit.
-          const wanted = new Set(paths);
-          for (const row of this.listNoteRevisionsForFts(paths)) {
+          const wanted = new Set(paths.filter(path => !isExternalFilePath(path)));
+          for (const row of this.listNoteRevisionsForFts([...wanted])) {
             if (wanted.has(row.fts_path) && contents[row.fts_path] == null) {
               contents[row.fts_path] = await this.fileContentForRow(row);
+            }
+          }
+          const missing = [...wanted].filter(path => contents[path] == null);
+          if (missing.length && this.usesNfcIds()) {
+            for (const path of missing) {
+              const row = this.findNfcNoteRow(path);
+              if (row) contents[path] = await this.fileContentForRow(row);
             }
           }
         }
@@ -1047,7 +1156,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     const content = typeof body.content === "string" ? body.content : null;
     const expectedBaseHash =
       typeof body.expectedBaseHash === "string" ? body.expectedBaseHash : "";
-    if (!path.endsWith(".md") || !isSafeVaultPath(path) || content == null) {
+    if (!path.endsWith(".md") || isExternalFilePath(path) || !isSafeVaultPath(path) || content == null) {
       return json({ error: "Invalid Markdown note path" }, { status: 400 });
     }
     if (!this.dbExists()) {
@@ -1086,8 +1195,8 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
 
     const now = Date.now();
     const noteDoc: DocBody = {
-      _id: existing?.id ?? noteDocIdForPath(path, this.usesCaseInsensitiveIds()),
-      path,
+      _id: existing?.id ?? noteDocIdForPath(this.usesNfcIds() ? path.normalize("NFC") : path, this.usesCaseInsensitiveIds()),
+      path: existingDoc?.path ?? path,
       children,
       ctime:
         typeof existingDoc?.ctime === "number" && !docIsDeleted(existingDoc)
@@ -1110,6 +1219,12 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     return json({ ok: true, path, rev: result.rev });
   }
 
+  private usesNfcIds(): boolean {
+    const version = this.winningRow("obsydian_livesync_version");
+    const features = version && !version.deleted && cloneBody(version).used_features;
+    return Array.isArray(features) && features.includes("nfc-path-identity-v1");
+  }
+
   /** True when existing note ids look lower-cased relative to their paths. */
   private usesCaseInsensitiveIds(): boolean {
     const row = this.first<{ id: string; path: string }>(
@@ -1120,7 +1235,8 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
        LIMIT 1`,
     );
     if (!row) return false;
-    return row.id !== row.path && row.id.replace(/^\//, "") === row.path.toLowerCase();
+    const path = this.usesNfcIds() ? row.path.normalize("NFC") : row.path;
+    return row.id === noteDocIdForPath(path, true);
   }
 
   private listNoteFiles(): LiveSyncFileRow[] {
@@ -1150,10 +1266,11 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
          )`,
     ));
     files.sort((a, b) => a.path.localeCompare(b.path));
-    return files;
+    return files.filter(file => !isExternalFilePath(file.path));
   }
 
   private findNoteRow(path: string, includeDeleted = false): RevRow | null {
+    if (isExternalFilePath(path)) return null;
     let row = this.first<RevRow>(
       `SELECT r.*
        FROM docs d
@@ -1173,9 +1290,23 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
        LIMIT 1`,
       path,
     );
-    if (!row) return null;
+    if (!row) return this.usesNfcIds() ? this.findNfcNoteRow(path, includeDeleted) : null;
     const hydrated = this.hydrateRevision(row);
     return !includeDeleted && docIsDeleted(cloneBody(hydrated)) ? null : hydrated;
+  }
+
+  private findNfcNoteRow(path: string, includeDeleted = false): RevRow | null {
+    const nfc = path.normalize("NFC");
+    const ids = new Set([noteDocIdForPath(nfc, false), noteDocIdForPath(nfc, true)]);
+    for (const id of ids) {
+      const row = this.winningRow(id);
+      if (!row) continue;
+      const doc = cloneBody(row);
+      if (typeof doc.path === "string" && doc.path.normalize("NFC") === nfc) {
+        return !includeDeleted && docIsDeleted(doc) ? null : row;
+      }
+    }
+    return null;
   }
 
   private async fileContent(path: string): Promise<string | null> {
@@ -1328,7 +1459,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
       const ftsDue = Number(this.getMeta(FTS_REBUILD_AT_META_KEY));
       if (!this.externalFullText() && ftsDue && ftsDue <= Date.now() && this.getMeta("maintenance_phase") === "index") {
         this.setMeta("maintenance_phase", "fts");
-        await this.withExclusive(() => this.maybeRunFtsBuild());
+        await this.withShared(() => this.maybeRunFtsBuild());
         await this.scheduleIndexing(0);
         return;
       }
@@ -1340,7 +1471,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
       // must not roll back the vector-indexing progress made above (SQLite DO
       // events are transactional), so defer it whenever this event did work.
       if (more || (worked && !retry)) await this.scheduleIndexing(0);
-      else if (!retry) await this.withExclusive(() => this.maybeRunFtsBuild());
+      else if (!retry) await this.withShared(() => this.maybeRunFtsBuild());
     } catch (error) {
       console.warn("LiveSync indexing failed", error);
       this.setMeta("index_retry_at", String(Date.now() + INDEX_RETRY_DELAY_MS));
@@ -1371,7 +1502,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     const fullText = this.bindings().fullText;
     const policy = await this.loadPolicy(ref);
     if (fullText?.indexVersion && this.getMeta("external_fts_version") !== fullText.indexVersion) {
-      await this.withExclusive(async () => {
+      await this.withShared(async () => {
         await this.requestFullTextRebuild();
         this.setMeta("external_fts_version", fullText.indexVersion!);
         this.setMeta("external_fts_building", "1");
@@ -1390,7 +1521,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     let moreChanges = false;
     let cacheReads = 0;
     let preparationLimit = false;
-    const prepared = await this.withExclusive(async () => {
+    const prepared = await this.withShared(async () => {
       if (this.embeddingNeedsVersionUpgrade()) {
         this.ctx.storage.sql.exec(`UPDATE index_state SET hash = NULL, pending = 1, attempts = 0`);
         this.setMeta(INDEXED_SEQ_META_KEY, "0");
@@ -1517,7 +1648,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
       }
     }
     const publishedAt = Date.now();
-    const result = await this.withExclusive(async () => {
+    const result = await this.withShared(async () => {
       for (const item of prepared) {
         const current = this.findNoteRow(item.path);
         const unchanged = (current?.id ?? null) === (item.source?.id ?? null) &&
@@ -2002,6 +2133,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
    * to a hashed segment.
    */
   private ftsDocIsLive(path: string, hash: string | null): boolean {
+    if (isExternalFilePath(path)) return false;
     const row = this.first<{ hash: string | null; fts_hash: string | null }>(
       `SELECT hash, fts_hash FROM index_state WHERE path = ?`,
       path,
@@ -2399,6 +2531,9 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
         row.deleted,
       );
       this.recalculateWinner(row.id);
+      // A chunk that is live again, restored here or written by a client, has
+      // no body to keep for restoring: ordinary compaction applies to it.
+      if (!row.deleted && row.id.startsWith("h:")) this.chunkGc.forget(row.id);
     });
     this.notifyWatchers();
     void this.scheduleIndexing();
@@ -2445,6 +2580,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
       if (parentRev && !parent) {
         return { ok: false, id, error: "conflict", reason: "Document update conflict." };
       }
+      await this.restoreChunksFor(id, doc);
       const seq = this.nextSeq();
       const deleted = doc._deleted === true ? 1 : 0;
       const parsed = parseRev(rev)!;
@@ -2470,6 +2606,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     const existing = this.rawRevRow(id, doc._rev);
     if (existing) return { ok: true, id, rev: doc._rev };
 
+    await this.restoreChunksFor(id, doc);
     const parsed = parseRev(doc._rev)!;
     const seq = this.nextSeq();
     const deleted = doc._deleted === true ? 1 : 0;
@@ -2488,6 +2625,65 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
       revHistory: revisionHistory(doc, doc._rev),
     });
     return { ok: true, id, rev: doc._rev };
+  }
+
+  /**
+   * Called before a file revision is stored. The file may point at chunks GC
+   * has collected: a client that had not pulled a chunk's tombstone still
+   * holds the chunk and reuses it without uploading. Bring those back first,
+   * so the file never lands pointing at a deleted chunk; a failure here fails
+   * the write, and the client sends the file again.
+   */
+  private async restoreChunksFor(id: string, doc: DocBody): Promise<void> {
+    // A file LiveSync deleted logically (`deleted`) reads as nothing: its chunks are not needed.
+    if (doc._deleted === true || doc.deleted === true || id.startsWith("h:") || !Array.isArray(doc.children)) return;
+    const { restored, lost } = await this.restoreChunks(chunkPointers(doc).external);
+    if (restored > 0) console.log("LiveSync restored collected chunks", { id, chunks: restored });
+    if (lost > 0) console.warn("LiveSync document points at deleted chunks", { id, chunks: lost });
+  }
+
+  /** Brings back those of the chunks (distinct ids) that are deleted and still have a kept body. */
+  private async restoreChunks(chunkIds: string[]): Promise<{ restored: number; lost: number }> {
+    let restored = 0;
+    let lost = 0;
+    for (const chunk of this.chunkGc.deletedAmong(chunkIds)) {
+      if (chunk.rev && (await this.restoreChunk(chunk.id, chunk.rev))) restored += 1;
+      else lost += 1;
+    }
+    return { restored, lost };
+  }
+
+  /**
+   * Writes a collected chunk's kept body back as an ordinary new revision over
+   * the deletion that currently wins. False when the body cannot be had; a
+   * read that merely failed throws, so the caller's write fails and is retried.
+   */
+  private async restoreChunk(id: string, rev: string): Promise<boolean> {
+    const kept = this.rawRevRow(id, rev);
+    const tombstone = this.rawWinningRow(id);
+    if (!kept || kept.deleted || !kept.body_available || !tombstone?.deleted) return false;
+    const giveUp = (error: Error): false => {
+      console.warn("LiveSync could not read a collected chunk", { id, message: error.message });
+      return false;
+    };
+    let stored: string | null;
+    try {
+      stored = await this.chunkBodies.read(id, rev);
+    } catch (error) {
+      // Only an object that is not there is given up on (e.g. a database
+      // restored to a point in time); any other failed read throws.
+      if (!(error instanceof ChunkBodyMissingError)) throw error;
+      return giveUp(error);
+    }
+    let body: DocBody;
+    try {
+      body = JSON.parse(stored ?? this.revisionBody(kept)) as DocBody;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      return giveUp(error);
+    }
+    const result = await this.insertRevision({ ...withoutMeta(body), _id: id, _rev: tombstone.rev }, { newEdits: true });
+    return result.ok;
   }
 
   private async handleDoc(request: Request, id: string): Promise<Response> {
@@ -2798,6 +2994,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     return {
       graceMs: ms(overrides.graceMs, auto?.graceMs ?? DEFAULT_CHUNK_GC_GRACE_MS),
       deletedFilesGraceMs: ms(overrides.deletedFilesGraceMs, auto?.deletedFilesGraceMs ?? DEFAULT_DELETED_FILES_GRACE_MS),
+      restoreMs: ms(overrides.restoreMs, auto?.restoreMs ?? DEFAULT_CHUNK_RESTORE_MS),
       limit: typeof overrides.limit === "number" && overrides.limit > 0 ? Math.floor(overrides.limit) : 1000,
     };
   }
@@ -2826,6 +3023,13 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
   }> {
     const now = Date.now();
     let scan = this.chunkGc.scan(now);
+    // Normally a chunk comes back when the file pointing at it arrives. This
+    // catches the files for which that did not complete.
+    const { restored } = await this.restoreChunks([...new Set(scan.missing.flatMap((file) => file.chunks))]);
+    if (restored > 0) {
+      console.log("LiveSync restored collected chunks", { files: scan.missing.length, chunks: restored });
+      scan = this.chunkGc.scan(now);
+    }
     // Deleted files first: once they are tombstones, the chunks only they held
     // are plain orphans and go in the same pass (their wait was the file's).
     const dueDeleted = this.chunkGc.dueDeletedFiles(scan, options.deletedFilesGraceMs, now);
@@ -2842,12 +3046,33 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     ].filter((chunk, index, all) => all.findIndex((other) => other.id === chunk.id) === index);
     const chunks: OrphanChunk[] = [];
     for (const chunk of dueChunks.slice(0, options.limit)) {
-      const result = await this.insertRevision({ _id: chunk.id, _rev: chunk.rev, _deleted: true }, { newEdits: true });
+      // Write bare CouchDB tombstones (without `type: "leaf"`) so clients using
+      // `readChunksOnline` (`selector: { type: { $ne: "leaf" } }`) still receive
+      // the deletion and evict any locally cached copy of the chunk. Otherwise,
+      // LiveSync's DatabaseWriteLayer treats a stale local chunk as an existing
+      // 409 duplicate and skips re-uploading it when the same content is re-added.
+      const tombstone: DocBody = { _id: chunk.id, _rev: chunk.rev, _deleted: true };
+      // A client that has not pulled this tombstone yet may still push a file
+      // that points at the chunk: keep the body so the chunk can come back.
+      // Stamped now rather than at the start of the run: the R2 retention of
+      // the body counts from here, and the chunk was live until this moment.
+      if (options.restoreMs > 0) this.chunkGc.keep(chunk.id, chunk.rev, Date.now());
+      const result = await this.insertRevision(tombstone, { newEdits: true });
       if (result.ok) chunks.push(chunk);
     }
-    if (files.length > 0 || chunks.length > 0) {
-      this.chunkGc.recordCollect(chunks, files, now);
-      this.compactStorage();
+    if (files.length > 0 || chunks.length > 0) this.chunkGc.recordCollect(chunks, files, now);
+    // Bodies kept for restoring are let go once `restoreMs` has passed, in the
+    // compaction's own transaction so none is left half released. Nothing live
+    // has pointed at them since the collection, so their R2 objects' retention
+    // counts from then.
+    const expiring = this.chunkGc.expiring(now - options.restoreMs);
+    if (files.length > 0 || chunks.length > 0 || expiring.length > 0 || restored > 0) {
+      this.compactStorage(() => {
+        for (const chunk of expiring) {
+          this.chunkGc.forget(chunk.id);
+          if (chunk.collectedAt !== null) this.chunkBodies.release(chunk.id, chunk.rev, chunk.collectedAt);
+        }
+      });
       await this.scheduleIndexing(0);
     }
     return {
@@ -2881,6 +3106,9 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     try {
       const result = await this.withExclusive(() => this.collectChunks(this.chunkGcOptions()));
       console.log("LiveSync chunk GC", { ...result.collected, remaining: result.remaining });
+      if (result.status.missing.files > 0) {
+        console.warn("LiveSync files point at missing chunks", result.status.missing);
+      }
       if (result.remaining > 0) {
         // More than one pass: come back soon and only then start the next interval.
         await this.scheduleIndexing(1_000);
@@ -2894,30 +3122,33 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
   }
 
   /** Drops the bodies of replaced revisions and squashes the changes feed (CouchDB `_compact`). */
-  private compactStorage(): void {
+  private compactStorage(before?: () => void): void {
     const sql = this.ctx.storage.sql;
     this.ctx.storage.transactionSync(() => {
-      this.chunkBodies.compact();
+      before?.();
+      // A collected chunk's last live revision keeps its body until chunk GC
+      // lets it go, so the chunk can be restored (see restoreChunk).
+      this.chunkBodies.compact(keptForRestore("chunk_body_refs"));
       sql.exec(
         `DELETE FROM rev_body_chunks
          WHERE EXISTS (
            SELECT 1 FROM revs child
            WHERE child.id = rev_body_chunks.id AND child.parent_rev = rev_body_chunks.rev
-         )`,
+         ) AND NOT ${keptForRestore("rev_body_chunks")}`,
       );
       sql.exec(
         `DELETE FROM rev_metadata
          WHERE EXISTS (
            SELECT 1 FROM revs child
            WHERE child.id = rev_metadata.id AND child.parent_rev = rev_metadata.rev
-         )`,
+         ) AND NOT ${keptForRestore("rev_metadata")}`,
       );
       sql.exec(
         `UPDATE revs SET body = '{}', body_chunked = 0, body_available = 0
          WHERE EXISTS (
            SELECT 1 FROM revs child
            WHERE child.id = revs.id AND child.parent_rev = revs.rev
-         )`,
+         ) AND NOT ${keptForRestore("revs")}`,
       );
       sql.exec(
         `UPDATE changes
@@ -2951,9 +3182,8 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     // Longpoll and continuous feeds are driven by the Worker, which re-asks
     // after a change notification; here every feed answers immediately.
     const started = Date.now();
-    this.selectorFallbacks = 0;
-    this.selectorScanned = 0;
-    const batch = await this.changeBatch(options, since);
+    const stats = { scanned: 0, fallbacks: 0 };
+    const batch = await this.changeBatch(options, since, stats);
     const selectedAt = Date.now();
     const results = await this.changeResults(batch.rows, options);
     if (results.length < batch.rows.length) {
@@ -2961,7 +3191,7 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
       batch.pending = this.first<{count: number}>(`SELECT COUNT(*) AS count FROM docs WHERE updated_seq > ?`, batch.lastSeq)?.count ?? 0;
     }
     console.log("LiveSync performance", { phase: "changes", selected: results.length, pending: batch.pending,
-      scanned: this.selectorScanned, metadataFallbacks: this.selectorFallbacks, selectMs: selectedAt - started, hydrateMs: Date.now() - selectedAt });
+      scanned: stats.scanned, metadataFallbacks: stats.fallbacks, selectMs: selectedAt - started, hydrateMs: Date.now() - selectedAt });
     const idle = batch.rows.length === 0 && batch.lastSeq === since;
     return json(
       {
@@ -2973,52 +3203,223 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     );
   }
 
-  private async changeBatch(options: Record<string, unknown>, since: number): Promise<ChangeBatch> {
+  private async changeBatch(
+    options: Record<string, unknown>,
+    since: number,
+    stats: { scanned: number; fallbacks: number },
+  ): Promise<ChangeBatch> {
     const cap = boolParam(options.include_docs) || options.selector ? 128 : 5000;
     const limit = Math.min(Math.max(numberParam(options.limit, 1000), 1), cap);
     const selector = (options.selector ?? null) as Selector | null;
     const style = String(options.style ?? "main_only");
-    const scanLimit = selector ? Math.min(limit * 10, 5000) : limit;
+    let scanLimit = selector ? Math.min(limit * 10, 5000) : limit;
     const rows: ChangeRow[] = [];
     let lastSeq = since;
+    // An on-demand client (`readChunksOnline`) pulls the bare tombstones chunk
+    // GC writes, and LiveSync then refuses to read a chunk whose local copy is
+    // a tombstone instead of fetching it. When the chunk is created again its
+    // live revision has to reach those clients too, so a chunk with a deleted
+    // revision in its tree passes that selector although it is a leaf.
+    const recreatedChunk = (docs: string) =>
+      isOnDemandPullSelector(selector)
+        ? `(${docs}.deleted = 0 AND ${docs}.id LIKE 'h:%' AND EXISTS (
+             SELECT 1 FROM revs gone WHERE gone.id = ${docs}.id AND gone.deleted = 1
+           ))`
+        : "0";
 
     // The limit applies to matching rows, not scanned documents. In particular,
     // a run of chunks must not look like the end of a filtered replication.
     while (rows.length < limit) {
-      // Each document appears once, at its latest change (including when
-      // deleting a winning revision reveals an older winner).
-      const candidates = this.rows<ChangeRow>(
-        `SELECT updated_seq AS seq, id, winning_rev AS rev, deleted
-         FROM docs
-         WHERE updated_seq > ?
-         ORDER BY updated_seq
-         LIMIT ?`,
-        lastSeq,
-        scanLimit,
-      );
-      for (const row of candidates) {
-        this.selectorScanned++;
-        lastSeq = row.seq;
-        if (style === "all_docs") {
-          const leaves = this.rawLeafRevs(row.id);
-          const matching: RevRow[] = [];
-          for (const leaf of leaves) {
-            if (!selector || await this.matchesRevisionSelector(leaf, selector)) matching.push(leaf);
+      if (style === "all_docs") {
+        // Fetch candidate docs, their leaf revisions, and rev_metadata in one
+        // query without reading `revs.body` (only selector fallbacks read bodies).
+        const joined = this.rows<{
+          seq: number;
+          id: string;
+          winning_rev: string | null;
+          doc_deleted: number;
+          recreated: number;
+          leaf_rev: string | null;
+          leaf_deleted: number | null;
+          soft_deleted: number | null;
+          path: string | null;
+          size: number | null;
+          mtime: number | null;
+          type: string | null;
+          has_metadata: number;
+        }>(
+          `SELECT c.seq, c.id, c.winning_rev, c.doc_deleted, c.recreated,
+                  r.rev AS leaf_rev, r.deleted AS leaf_deleted,
+                  m.soft_deleted, m.path, m.size, m.mtime, m.type,
+                  (m.id IS NOT NULL) AS has_metadata
+           FROM (
+             SELECT updated_seq AS seq, id, winning_rev, deleted AS doc_deleted,
+                    ${recreatedChunk("docs")} AS recreated
+             FROM docs
+             WHERE updated_seq > ?
+             ORDER BY updated_seq
+             LIMIT ?
+           ) c
+           LEFT JOIN revs r ON r.id = c.id
+             AND NOT EXISTS (
+               SELECT 1 FROM revs child WHERE child.id = r.id AND child.parent_rev = r.rev
+             )
+           LEFT JOIN rev_metadata m ON m.id = r.id AND m.rev = r.rev
+           ORDER BY c.seq, c.id`,
+          lastSeq,
+          scanLimit,
+        );
+        const grouped: Array<{
+          seq: number;
+          id: string;
+          rev: string;
+          deleted: number;
+          recreated: boolean;
+          leaves: Array<{ rev: string; deleted: number; metadata: RevisionMetadata | null }>;
+        }> = [];
+        for (const item of joined) {
+          let group = grouped.at(-1);
+          if (!group || group.id !== item.id || group.seq !== item.seq) {
+            group = {
+              seq: item.seq,
+              id: item.id,
+              rev: item.winning_rev ?? "",
+              deleted: item.doc_deleted,
+              recreated: item.recreated === 1,
+              leaves: [],
+            };
+            grouped.push(group);
+          }
+          if (item.leaf_rev !== null) {
+            group.leaves.push({
+              rev: item.leaf_rev,
+              deleted: item.leaf_deleted ?? 0,
+              metadata: item.has_metadata
+                ? {
+                    soft_deleted: item.soft_deleted ?? 0,
+                    path: item.path,
+                    size: item.size,
+                    mtime: item.mtime,
+                    type: item.type,
+                  }
+                : null,
+            });
+          }
+        }
+        for (const doc of grouped) {
+          stats.scanned++;
+          lastSeq = doc.seq;
+          const matching: string[] = [];
+          for (const leaf of doc.leaves) {
+            if (
+              !selector ||
+              (doc.recreated && !leaf.deleted) ||
+              (await this.matchesCandidateSelector(
+                { id: doc.id, rev: leaf.rev, deleted: leaf.deleted },
+                leaf.metadata,
+                selector,
+                stats,
+              ))
+            ) {
+              matching.push(leaf.rev);
+            }
           }
           if (matching.length === 0) continue;
-          rows.push({ ...row, revs: matching.map((leaf) => leaf.rev) });
-        } else {
-          if (selector) {
-            const winning = this.rawWinningRow(row.id);
-            if (!winning || !await this.matchesRevisionSelector(winning, selector)) continue;
-          }
-          rows.push(row);
+          rows.push({ seq: doc.seq, id: doc.id, rev: doc.rev, deleted: doc.deleted, revs: matching });
+          if (rows.length === limit) break;
         }
-        if (rows.length === limit) break;
-      }
-      if (rows.length < limit && candidates.length < scanLimit) {
-        lastSeq = this.currentSeq();
-        break;
+        if (rows.length < limit && grouped.length < scanLimit) {
+          lastSeq = this.currentSeq();
+          break;
+        }
+        if (selector && rows.length < limit && scanLimit < 5000) {
+          scanLimit = Math.min(scanLimit * 2, 5000);
+        }
+      } else if (selector) {
+        const candidates = this.rows<{
+          seq: number;
+          id: string;
+          rev: string | null;
+          deleted: number;
+          recreated: number;
+          soft_deleted: number | null;
+          path: string | null;
+          size: number | null;
+          mtime: number | null;
+          type: string | null;
+          has_metadata: number;
+        }>(
+          `SELECT d.updated_seq AS seq, d.id, d.winning_rev AS rev, d.deleted,
+                  ${recreatedChunk("d")} AS recreated,
+                  m.soft_deleted, m.path, m.size, m.mtime, m.type,
+                  (m.id IS NOT NULL) AS has_metadata
+           FROM docs d
+           LEFT JOIN rev_metadata m ON m.id = d.id AND m.rev = d.winning_rev
+           WHERE d.updated_seq > ?
+           ORDER BY d.updated_seq
+           LIMIT ?`,
+          lastSeq,
+          scanLimit,
+        );
+        for (const row of candidates) {
+          stats.scanned++;
+          lastSeq = row.seq;
+          if (!row.rev) continue;
+          const metadata: RevisionMetadata | null = row.has_metadata
+            ? {
+                soft_deleted: row.soft_deleted ?? 0,
+                path: row.path,
+                size: row.size,
+                mtime: row.mtime,
+                type: row.type,
+              }
+            : null;
+          if (
+            row.recreated !== 1 &&
+            !(await this.matchesCandidateSelector(
+              { id: row.id, rev: row.rev, deleted: row.deleted },
+              metadata,
+              selector,
+              stats,
+            ))
+          ) {
+            continue;
+          }
+          rows.push({ seq: row.seq, id: row.id, rev: row.rev, deleted: row.deleted });
+          if (rows.length === limit) break;
+        }
+        if (rows.length < limit && candidates.length < scanLimit) {
+          lastSeq = this.currentSeq();
+          break;
+        }
+        if (rows.length < limit && scanLimit < 5000) {
+          scanLimit = Math.min(scanLimit * 2, 5000);
+        }
+      } else {
+        // Each document appears once, at its latest change (including when
+        // deleting a winning revision reveals an older winner).
+        const candidates = this.rows<ChangeRow>(
+          `SELECT updated_seq AS seq, id, winning_rev AS rev, deleted
+           FROM docs
+           WHERE updated_seq > ?
+           ORDER BY updated_seq
+           LIMIT ?`,
+          lastSeq,
+          scanLimit,
+        );
+        for (const row of candidates) {
+          stats.scanned++;
+          lastSeq = row.seq;
+          rows.push(row);
+          if (rows.length === limit) break;
+        }
+        if (rows.length < limit && candidates.length < scanLimit) {
+          lastSeq = this.currentSeq();
+          break;
+        }
+        if (rows.length < limit && scanLimit < 5000) {
+          scanLimit = Math.min(scanLimit * 2, 5000);
+        }
       }
     }
     return {
@@ -3031,12 +3432,18 @@ export abstract class LiveSyncVaultDO<TEnv = unknown> {
     };
   }
 
-  private async matchesRevisionSelector(row: RevRow, selector: Selector): Promise<boolean> {
-    const metadata = this.first<RevisionMetadata>(`SELECT * FROM rev_metadata WHERE id = ? AND rev = ?`, row.id, row.rev);
+  private async matchesCandidateSelector(
+    row: { id: string; rev: string; deleted: number },
+    metadata: RevisionMetadata | null,
+    selector: Selector,
+    stats: { scanned: number; fallbacks: number },
+  ): Promise<boolean> {
     const matched = matchesMetadata(row, metadata, selector);
     if (matched !== undefined) return matched;
-    this.selectorFallbacks++;
-    return matchesSelector(await this.publicDoc(row), selector);
+    stats.fallbacks++;
+    const full = this.rawRevRow(row.id, row.rev);
+    if (!full) return false;
+    return matchesSelector(await this.publicDoc(full), selector);
   }
 
   private async changeResults(rows: ChangeRow[], options: Record<string, unknown>): Promise<Record<string, unknown>[]> {

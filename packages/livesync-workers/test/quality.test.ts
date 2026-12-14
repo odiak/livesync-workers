@@ -48,6 +48,12 @@ describe("selector safety and metadata equivalence", () => {
     expect(matchesMetadata(row, metadata, {$and: [{type: "plain"}, {size: {$gte: 8}}, {_id: "a"}]})).toBe(true);
     expect(matchesMetadata(row, metadata, {mtime: {$exists: false}})).toBeUndefined();
     expect(matchesMetadata(row, metadata, {$or: [{path: "a.md"}, {data: "unknown"}]})).toBe(true);
+    // A typed metadata column that is NULL cannot equal a value of that type, so $ne/$eq resolve without body reads.
+    const tombstoneMeta = {type: null, path: null, size: null, mtime: null, soft_deleted: 0};
+    expect(matchesMetadata({id: "gone.md", rev: "2-b", deleted: 1}, tombstoneMeta, {type: {$ne: "leaf"}})).toBe(true);
+    expect(matchesMetadata({id: "gone.md", rev: "2-b", deleted: 1}, tombstoneMeta, {type: "leaf"})).toBe(false);
+    expect(matchesMetadata({id: "gone.md", rev: "2-b", deleted: 1}, tombstoneMeta, {type: {$exists: false}})).toBeUndefined();
+    expect(matchesMetadata({id: "gone.md", rev: "2-b", deleted: 1}, null, {type: {$ne: "leaf"}})).toBeUndefined();
   });
 });
 

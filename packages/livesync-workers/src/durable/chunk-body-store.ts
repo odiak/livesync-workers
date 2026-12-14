@@ -43,6 +43,13 @@ type Candidate = { id: string; rev: string; body: string; body_chunked: number; 
 /** Private R2 objects are scoped to a vault. Only the body moves; revision and
  * replication metadata remain in SQLite. The owner serializes operations so
  * compaction/purge cannot delete a body while a read or upload is in flight. */
+/** The database points at an R2 object that is not there (as opposed to a read that failed). */
+export class ChunkBodyMissingError extends Error {
+  constructor() {
+    super("Stored chunk body is missing from R2");
+  }
+}
+
 export class ChunkBodyStore {
   constructor(
     private readonly storage: DurableObjectStorage,
@@ -180,14 +187,28 @@ export class ChunkBodyStore {
     const row = this.rows<{ object_key: string }>(`SELECT object_key FROM chunk_body_refs WHERE id = ? AND rev = ?`, id, rev)[0];
     if (!row) return null;
     const object = await this.bucket().get(row.object_key);
-    if (!object) throw new Error("Stored chunk body is missing from R2");
+    if (!object) throw new ChunkBodyMissingError();
     return object.text();
   }
 
-  compact(): void {
+  /** Unreferences the bodies of replaced revisions, except those `keep` (a SQL condition on this table) holds back. */
+  compact(keep: string): void {
     this.storage.sql.exec(`DELETE FROM chunk_body_refs WHERE EXISTS (
       SELECT 1 FROM revs child WHERE child.id = chunk_body_refs.id AND child.parent_rev = chunk_body_refs.rev
-    )`);
+    ) AND NOT ${keep}`);
+  }
+
+  /**
+   * Unreferences one revision's body. Nothing live has pointed at it since
+   * `since` (it was only held back from compaction), so the retention period
+   * of its object counts from then rather than from now.
+   */
+  release(id: string, rev: string, since: number): void {
+    const row = this.rows<{ object_key: string }>(`SELECT object_key FROM chunk_body_refs WHERE id = ? AND rev = ?`, id, rev)[0];
+    if (!row) return;
+    this.storage.sql.exec(`DELETE FROM chunk_body_refs WHERE id = ? AND rev = ?`, id, rev);
+    this.storage.sql.exec(`UPDATE chunk_objects SET unreferenced_at = ? WHERE object_key = ? AND unreferenced_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM chunk_body_refs b WHERE b.object_key = chunk_objects.object_key)`, since, row.object_key);
   }
 
   /** Objects nothing points at: not yet stamped, or stamped long enough ago to delete. */

@@ -114,7 +114,7 @@ async function startClient(vaultId, reuse) {
     },
   });
   assert.equal(client.session.readiness.obsidianVersion, '1.13.7');
-  assert.equal(client.session.readiness.pluginVersion, '1.0.34');
+  assert.equal(client.session.readiness.pluginVersion, '1.0.53');
   result.actualObsidian = true;
   result.versions.push(client.session.readiness);
   await eventually(async () =>

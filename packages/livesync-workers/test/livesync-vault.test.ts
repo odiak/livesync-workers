@@ -121,6 +121,34 @@ const leafDoc = (id: string, data: string) => ({
 });
 
 describe("LiveSync internal note access", () => {
+  it("keeps replicated external files out of reads, listings and note writes", async () => {
+    const { durableObject } = await created();
+    const path = "FiLe:/outside.md";
+    await replicate(durableObject, [leafDoc("h:a", "private"), noteDoc(path, "1-ext", path, ["h:a"])]);
+    const op = (op: string) => internalOp(durableObject, { op, path, paths: [path], content: "new" });
+    expect(await (await op("listFileStats")).json()).toEqual({ files: [] });
+    expect(await (await op("readNote")).json()).toEqual({ content: null });
+    expect((await op("readFile")).status).toBe(404);
+    expect((await op("writeNote")).status).toBe(400);
+    expect(await (await op("readNotes")).json()).toEqual({ contents: { [path]: null } });
+  });
+
+  it.each([0, 1])("resolves file identity according to the vault declaration %i", async version => {
+    const { durableObject } = await created();
+    if (version) await replicate(durableObject, [{
+      _id: "obsydian_livesync_version", _rev: "1-v", type: "versioninfo", version: 13,
+      used_features: ["nfc-path-identity-v1"],
+    }]);
+    const composed = "ガ.md", physical = composed.normalize("NFD");
+    const write = (path: string, content: string) => internalOp(durableObject, { op: "writeNote", path, content });
+    expect((await write(physical, "original")).ok).toBe(true);
+    const read = await internalOp(durableObject, { op: "readNote", path: composed });
+    expect(await read.json()).toEqual({ content: version ? "original" : null });
+    expect((await write(composed, "second")).ok).toBe(true);
+    const listing = await internalOp(durableObject, { op: "listMarkdownPaths" });
+    expect((await listing.json() as { paths: string[] }).paths.sort()).toEqual((version ? [physical] : [physical, composed]).sort());
+  });
+
   it("lists markdown notes and reassembles chunked content", async () => {
     const { durableObject } = await created();
     await replicate(durableObject, [

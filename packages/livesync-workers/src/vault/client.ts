@@ -8,6 +8,7 @@ import { extractSnippet } from "../search/fts/search.js";
 import {
   isInternalFilePath,
   isReservedPath,
+  isExternalFilePath,
   READ_NOTES_BATCH_SIZE,
   type DailyNoteSettings,
   type FullTextSearchHit,
@@ -163,7 +164,7 @@ class VaultClient implements Vault {
    * resolves hidden files from their plain path, so callers lose nothing.
    */
   private hidden(path: string): boolean {
-    return this.restricted && (isInternalFilePath(path) || isReservedPath(path, this.policy.reservedPaths));
+    return isExternalFilePath(path) || (this.restricted && (isInternalFilePath(path) || isReservedPath(path, this.policy.reservedPaths)));
   }
 
   private async internalResponse(body: Record<string, unknown>): Promise<Response> {

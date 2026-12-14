@@ -388,6 +388,7 @@ function continuousChangesProxy(
   const encoder = new TextEncoder();
   const deadline = Date.now() + clampWait(numberParam(options.timeout, MAX_WAIT_MS));
   const heartbeat = clampWait(numberParam(options.heartbeat, 10_000));
+  let remainingRows = Math.max(1, numberParam(options.limit, Infinity));
   let pending = firstBatch.pending ?? 0;
   let cursor = options.since === undefined ? "0" : String(options.since);
 
@@ -401,6 +402,8 @@ function continuousChangesProxy(
           }
           if (batch.last_seq !== undefined) cursor = String(batch.last_seq);
           pending = batch.pending ?? 0;
+          remainingRows -= batch.results?.length ?? 0;
+          if (remainingRows <= 0) break;
           batch = null;
           const remaining = deadline - Date.now();
           if (remaining <= 0) break;
@@ -409,7 +412,10 @@ function continuousChangesProxy(
             controller.enqueue(encoder.encode("\n"));
             if (Date.now() >= deadline) break;
           }
-          const response = await fetchChanges({ feed: "normal", since: cursor });
+          const response = await fetchChanges({
+            feed: "normal", since: cursor,
+            ...(Number.isFinite(remainingRows) ? { limit: String(remainingRows) } : {}),
+          });
           if (!response.ok) {
             throw new Error(`_changes failed mid-stream: ${response.status}`);
           }

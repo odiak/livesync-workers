@@ -19,10 +19,19 @@
  * longer grace period of their own: once a deleted file has been seen deleted
  * for that long, the collector turns it into a CouchDB tombstone and collects
  * the chunks only it held, so nothing points at a chunk that is gone.
+ *
+ * A client that has not pulled a chunk's tombstone yet still holds the chunk
+ * and, writing the same content again, reuses it without uploading: the file
+ * it pushes points at a chunk the server has deleted. The body of a collected
+ * chunk is therefore kept for a while longer (`restoreMs`), out of reach of
+ * compaction, so the vault object can bring the chunk back when such a file
+ * arrives. Files pointing at a chunk that cannot be brought back are reported
+ * as `missing`.
  */
 
 export const DEFAULT_CHUNK_GC_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 export const DEFAULT_DELETED_FILES_GRACE_MS = 30 * 24 * 60 * 60 * 1000;
+export const DEFAULT_CHUNK_RESTORE_MS = 30 * 24 * 60 * 60 * 1000;
 /** How often the automatic collection runs when a host turns it on. */
 export const DEFAULT_CHUNK_GC_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 const SCAN_AT_KEY = "chunk_gc_scan_at";
@@ -37,13 +46,26 @@ export type ChunkGcOptions = {
   graceMs?: number;
   /** How long a logically deleted file is kept restorable. Default 30 days. */
   deletedFilesGraceMs?: number;
+  /**
+   * How long the body of a collected chunk is kept, so that a file still
+   * pointing at it can bring it back. Default 30 days; 0 keeps nothing.
+   */
+  restoreMs?: number;
   /** Deletions per collect call (files and chunks together). Default 1000. */
   limit?: number;
 };
 
+/** A live file and the chunks it points at that are deleted or were never uploaded. */
+export type FileMissingChunks = { id: string; chunks: string[] };
+
 export type ChunkGcStatus = {
   graceMs: number;
   deletedFilesGraceMs: number;
+  restoreMs: number;
+  /** Collected chunks whose body is still kept for restoring. */
+  restorable: ChunkGcBytes & { oldestCollectedAt: number | null };
+  /** Live files whose winning revision points at chunks that are gone, with a few of their document ids. */
+  missing: { files: number; chunks: number; examples: string[] };
   /** Live chunk documents nothing references right now. */
   orphans: ChunkGcBytes;
   /** Orphans a scan has already recorded, with when the oldest was first seen. */
@@ -72,9 +94,14 @@ export type ChunkGcScan = {
   /** Live chunks referenced by deleted files only. */
   held: OrphanChunk[];
   deletedFiles: DeletedFile[];
+  missing: FileMissingChunks[];
 };
 
 type Sql = Pick<SqlStorage, "exec">;
+
+/** SQL: the row of `table` (columns `id`, `rev`) is a collected chunk's revision, kept for restoring. */
+export const keptForRestore = (table: string): string =>
+  `EXISTS (SELECT 1 FROM collected_chunks kept WHERE kept.id = ${table}.id AND kept.rev = ${table}.rev)`;
 
 export function sumChunks(rows: Iterable<OrphanChunk>): ChunkGcBytes {
   const total = { count: 0, sqliteBytes: 0, r2Bytes: 0 };
@@ -86,14 +113,27 @@ export function sumChunks(rows: Iterable<OrphanChunk>): ChunkGcBytes {
   return total;
 }
 
-function childrenOf(body: string): string[] {
+/** The chunks a file document points at; `external` leaves out those it carries inline (`eden`). */
+export function chunkPointers(doc: { children?: unknown; eden?: unknown }): { children: string[]; external: string[] } {
+  const children = Array.isArray(doc.children) ? doc.children.filter((id): id is string => typeof id === "string") : [];
+  const eden = doc.eden && typeof doc.eden === "object" ? doc.eden as Record<string, { data?: unknown } | null> : {};
+  // Inline only when the entry holds the content, which is what reading a file asks of it.
+  const inline = (id: string) => Object.hasOwn(eden, id) && typeof eden[id]?.data === "string";
+  return { children, external: [...new Set(children.filter((id) => !inline(id)))] };
+}
+
+function pointersOf(body: string): { children: string[]; external: string[] } {
   try {
-    const children = (JSON.parse(body) as { children?: unknown }).children;
-    return Array.isArray(children) ? children.filter((id): id is string => typeof id === "string") : [];
+    return chunkPointers(JSON.parse(body) as { children?: unknown; eden?: unknown });
   } catch {
-    return [];
+    return { children: [], external: [] };
   }
 }
+
+const SQLITE_BYTES_SQL = `LENGTH(CAST(r.body AS BLOB)) + COALESCE(
+  (SELECT SUM(LENGTH(CAST(c.body AS BLOB))) FROM rev_body_chunks c WHERE c.id = r.id AND c.rev = r.rev), 0)`;
+const R2_BYTES_SQL = `COALESCE((SELECT o.bytes FROM chunk_body_refs b JOIN chunk_objects o ON o.object_key = b.object_key
+  WHERE b.id = r.id AND b.rev = r.rev), 0)`;
 
 export class ChunkGarbageCollector {
   constructor(private readonly storage: DurableObjectStorage) {
@@ -103,6 +143,15 @@ export class ChunkGarbageCollector {
     storage.sql.exec(`CREATE TABLE IF NOT EXISTS deleted_file_gc (
       id TEXT PRIMARY KEY, rev TEXT NOT NULL, marked_at INTEGER NOT NULL
     )`);
+    // `rev` is the chunk's last live revision, whose body compaction leaves
+    // alone while the row exists.
+    storage.sql.exec(`CREATE TABLE IF NOT EXISTS collected_chunks (
+      id TEXT PRIMARY KEY, rev TEXT NOT NULL, collected_at INTEGER NOT NULL
+    )`);
+  }
+
+  private hasR2(): boolean {
+    return this.rows<{ name: string }>(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chunk_body_refs'`).length > 0;
   }
 
   private get sql(): Sql {
@@ -132,10 +181,17 @@ export class ChunkGarbageCollector {
    * Current (leaf, non-tombstone) revisions of non-chunk documents with the
    * chunks they point at, split by whether the file is logically deleted.
    */
-  private references(): { live: Set<string>; deleted: Set<string>; deletedFiles: DeletedFile[] } {
+  private references(): {
+    live: Set<string>;
+    deleted: Set<string>;
+    deletedFiles: DeletedFile[];
+    /** Winning revisions of live files, with the chunks they need as documents. */
+    files: Array<{ id: string; external: string[] }>;
+  } {
     const live = new Set<string>();
     const deleted = new Set<string>();
     const deletedFiles: DeletedFile[] = [];
+    const files: Array<{ id: string; external: string[] }> = [];
     const rows = this.rows<{ id: string; rev: string; body: string; body_chunked: number; soft_deleted: number; winning: number }>(
       `SELECT r.id, r.rev, r.body, r.body_chunked, COALESCE(m.soft_deleted, 0) AS soft_deleted,
               (d.winning_rev = r.rev) AS winning
@@ -146,25 +202,31 @@ export class ChunkGarbageCollector {
          AND NOT EXISTS (SELECT 1 FROM revs child WHERE child.id = r.id AND child.parent_rev = r.rev)`,
     );
     for (const row of rows) {
-      const children = childrenOf(this.revisionBody(row.id, row.rev, row.body, row.body_chunked));
+      const { children, external } = pointersOf(this.revisionBody(row.id, row.rev, row.body, row.body_chunked));
       const target = row.soft_deleted ? deleted : live;
       for (const id of children) target.add(id);
       if (row.soft_deleted && row.winning) deletedFiles.push({ id: row.id, rev: row.rev, children });
+      if (!row.soft_deleted && row.winning && external.length > 0) files.push({ id: row.id, external });
     }
-    return { live, deleted, deletedFiles };
+    return { live, deleted, deletedFiles, files };
+  }
+
+  /** Live files whose winning revision needs any of these chunks as documents, oldest change first. */
+  filesPointingAt(chunkIds: string[]): string[] {
+    if (chunkIds.length === 0) return [];
+    const wanted = new Set(chunkIds);
+    const files = this.references().files.filter((file) => file.external.some((id) => wanted.has(id))).map((file) => file.id);
+    return this.rows<{ id: string }>(
+      `SELECT id FROM docs WHERE id IN (SELECT value FROM json_each(?)) ORDER BY updated_seq`, JSON.stringify(files),
+    ).map((row) => row.id);
   }
 
   /** Live `leaf` chunk documents, with what they cost in SQLite and R2. */
   private liveChunks(): OrphanChunk[] {
-    const hasR2 = this.rows<{ name: string }>(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chunk_body_refs'`).length > 0;
     return this.rows<{ id: string; rev: string; sqlite_bytes: number; r2_bytes: number }>(
       `SELECT d.id, d.winning_rev AS rev,
-         LENGTH(CAST(r.body AS BLOB)) + COALESCE(
-           (SELECT SUM(LENGTH(CAST(c.body AS BLOB))) FROM rev_body_chunks c WHERE c.id = r.id AND c.rev = r.rev), 0) AS sqlite_bytes,
-         ${hasR2
-           ? `COALESCE((SELECT o.bytes FROM chunk_body_refs b JOIN chunk_objects o ON o.object_key = b.object_key
-                WHERE b.id = r.id AND b.rev = r.rev), 0)`
-           : "0"} AS r2_bytes
+         ${SQLITE_BYTES_SQL} AS sqlite_bytes,
+         ${this.hasR2() ? R2_BYTES_SQL : "0"} AS r2_bytes
        FROM docs d
        JOIN revs r ON r.id = d.id AND r.rev = d.winning_rev
        LEFT JOIN rev_metadata m ON m.id = d.id AND m.rev = d.winning_rev
@@ -175,14 +237,86 @@ export class ChunkGarbageCollector {
 
   /** What the vault looks like right now, without recording anything. */
   look(): ChunkGcScan {
-    const { live, deleted, deletedFiles } = this.references();
+    const { live, deleted, deletedFiles, files } = this.references();
     const orphans: OrphanChunk[] = [];
     const held: OrphanChunk[] = [];
+    const present = new Set<string>();
     for (const chunk of this.liveChunks()) {
+      present.add(chunk.id);
       if (live.has(chunk.id)) continue;
       (deleted.has(chunk.id) ? held : orphans).push(chunk);
     }
-    return { orphans, held, deletedFiles };
+    const missing: FileMissingChunks[] = [];
+    for (const file of files) {
+      const chunks = file.external.filter((id) => !present.has(id));
+      if (chunks.length > 0) missing.push({ id: file.id, chunks });
+    }
+    return { orphans, held, deletedFiles, missing };
+  }
+
+  /**
+   * Remember a chunk about to be collected: its last live revision stays
+   * readable until the row goes. Recorded before the tombstone is written, so
+   * a body is never dropped for want of this row; a row whose tombstone was
+   * never written belongs to a live chunk, and `expiring` hands it back.
+   */
+  keep(id: string, rev: string, now = Date.now()): void {
+    this.sql.exec(
+      `INSERT INTO collected_chunks (id, rev, collected_at) VALUES (?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET rev = excluded.rev, collected_at = excluded.collected_at`,
+      id, rev, now,
+    );
+  }
+
+  /** The chunk is live again, or its time is up: compaction may take the kept body. */
+  forget(id: string): void {
+    this.sql.exec(`DELETE FROM collected_chunks WHERE id = ?`, id);
+  }
+
+  /**
+   * Which of these chunks are deleted right now, with the revision kept for
+   * restoring each (null when nothing is kept).
+   */
+  deletedAmong(ids: string[]): Array<{ id: string; rev: string | null }> {
+    if (ids.length === 0) return [];
+    return this.rows<{ id: string; rev: string | null }>(
+      `SELECT d.id, k.rev
+       FROM docs d
+       LEFT JOIN collected_chunks k ON k.id = d.id
+       WHERE d.deleted = 1 AND d.winning_rev IS NOT NULL AND d.id IN (SELECT value FROM json_each(?))
+       ORDER BY d.id`,
+      JSON.stringify(ids),
+    );
+  }
+
+  /**
+   * The kept bodies to let go (`forget`): those collected at or before
+   * `before`, and those whose chunk is not deleted (`collectedAt` null:
+   * ordinary compaction applies to it).
+   */
+  expiring(before: number): Array<{ id: string; rev: string; collectedAt: number | null }> {
+    return this.rows<{ id: string; rev: string; collected_at: number; deleted: number }>(
+      `SELECT k.id, k.rev, k.collected_at, COALESCE(d.deleted, 0) AS deleted
+       FROM collected_chunks k
+       LEFT JOIN docs d ON d.id = k.id
+       WHERE k.collected_at <= ? OR COALESCE(d.deleted, 0) = 0`,
+      before,
+    ).map((row) => ({ id: row.id, rev: row.rev, collectedAt: row.deleted ? Number(row.collected_at) : null }));
+  }
+
+  private restorable(): ChunkGcBytes & { oldestCollectedAt: number | null } {
+    const row = this.rows<{ count: number; oldest: number | null; sqlite_bytes: number | null; r2_bytes: number | null }>(
+      `SELECT COUNT(*) AS count, MIN(k.collected_at) AS oldest,
+              SUM(${SQLITE_BYTES_SQL}) AS sqlite_bytes, SUM(${this.hasR2() ? R2_BYTES_SQL : "0"}) AS r2_bytes
+       FROM collected_chunks k
+       JOIN revs r ON r.id = k.id AND r.rev = k.rev`,
+    )[0]!;
+    return {
+      count: Number(row.count),
+      sqliteBytes: Number(row.sqlite_bytes ?? 0),
+      r2Bytes: Number(row.r2_bytes ?? 0),
+      oldestCollectedAt: row.oldest === null ? null : Number(row.oldest),
+    };
   }
 
   /**
@@ -256,7 +390,7 @@ export class ChunkGarbageCollector {
     };
   }
 
-  status(options: Required<Pick<ChunkGcOptions, "graceMs" | "deletedFilesGraceMs">>, scan = this.look(), now = Date.now()): ChunkGcStatus {
+  status(options: Required<Pick<ChunkGcOptions, "graceMs" | "deletedFilesGraceMs" | "restoreMs">>, scan = this.look(), now = Date.now()): ChunkGcStatus {
     const number = (key: string) => {
       const value = Number(this.meta(key));
       return value > 0 ? value : null;
@@ -266,6 +400,13 @@ export class ChunkGarbageCollector {
     return {
       graceMs: options.graceMs,
       deletedFilesGraceMs: options.deletedFilesGraceMs,
+      restoreMs: options.restoreMs,
+      restorable: this.restorable(),
+      missing: {
+        files: scan.missing.length,
+        chunks: new Set(scan.missing.flatMap((file) => file.chunks)).size,
+        examples: scan.missing.slice(0, 5).map((file) => file.id),
+      },
       orphans: sumChunks(scan.orphans),
       marked: this.markedSummary("chunk_gc", scan.orphans),
       due: sumChunks(this.due(scan, options.graceMs, now)),
